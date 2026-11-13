@@ -15,7 +15,7 @@ use crate::gemm_f32::{
     gemm_f32, gemm_f32_bias, gemm_f32_bias_relu, gemm_f32_small, gemm_f32_small_bias,
     gemm_f32_small_relu, GEMM_BM, GEMM_BN, GEMM_BN_SMALL, GEMM_BM_SMALL,
 };
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, PipeJob};
 use crate::shaders;
 use crate::tuning;
 use crate::weights::{Weights, CTC_PAD, FFN, HIDDEN, QKV};
@@ -1741,43 +1741,68 @@ impl Pipes {
         let arg_pl = pl(&arg_l, "arg");
         let fbank_pl = pl(&fbank_l, "fbank");
         let lfr_pl = pl(&lfr_l, "lfr");
+        // 一批批建（见 `Gpu::pipelines`）：逐条建时成本全在驱动侧编译。
+        let jobs = [
+            PipeJob::new("ln", shaders::layernorm(), "layernorm", &ln_pl),
+            PipeJob::new("gemm", gemm_f32(false, false, false), "gemm", &gemm_pl),
+            PipeJob::new("gemm-nt", gemm_f32(true, false, false), "gemm", &gemm_pl),
+            PipeJob::new("gemm-b", gemm_f32_bias(false), "gemm", &gemm_b_pl),
+            PipeJob::new("gemm-f32c", gemm_f32_bias(true), "gemm", &gemm_b_pl),
+            PipeJob::new("gemm-small", gemm_f32_small(false, false, false), "gemm", &gemm_pl),
+            PipeJob::new("gemm-nt-small", gemm_f32_small(true, false, false), "gemm", &gemm_pl),
+            PipeJob::new("gemm-b-small", gemm_f32_small_bias(false), "gemm", &gemm_b_pl),
+            PipeJob::new("gemm-f32c-small", gemm_f32_small_bias(true), "gemm", &gemm_b_pl),
+            PipeJob::new("gemm-b-relu", gemm_f32_bias_relu(), "gemm", &gemm_b_pl),
+            PipeJob::new("gemm-b-small-relu", gemm_f32_small_relu(), "gemm", &gemm_b_pl),
+            PipeJob::new("fsmn", shaders::fsmn(), "fsmn", &fsmn_pl),
+            PipeJob::new("fsmn-plain", shaders::fsmn_plain(), "fsmn_plain", &fsmn_pl),
+            PipeJob::new("fsmn-rows", shaders::fsmn_rows(), "fsmn", &fsmn_pl),
+            PipeJob::new("fsmn-rows-plain", shaders::fsmn_rows_plain(), "fsmn_rows_plain", &fsmn_pl),
+            PipeJob::new("split", shaders::split_qkv(), "split", &split_pl),
+            PipeJob::new("soft", shaders::softmax(), "softmax", &soft_pl),
+            PipeJob::new("soft-plain", shaders::softmax_plain(), "softmax_plain", &soft_pl),
+            PipeJob::new("soft-cache", shaders::softmax_cached(), "softmax_cached", &soft_pl),
+            PipeJob::new("soft-cache-plain", shaders::softmax_cached_plain(), "softmax_cached_plain", &soft_pl),
+            PipeJob::new("merge", shaders::merge_heads(), "merge", &merge_pl),
+            PipeJob::new("add", shaders::add(), "add", &add_pl),
+            PipeJob::new("relu", shaders::relu(), "relu", &relu_pl),
+            PipeJob::new("arg", shaders::argmax(), "argmax", &arg_pl),
+            PipeJob::new("fbank", shaders::fbank(), "fbank", &fbank_pl),
+            PipeJob::new("lfr", shaders::lfr_features(), "lfr_features", &lfr_pl),
+        ];
+        let mut built = gpu.pipelines(&jobs)?;
+        let mut take = |name: &str| -> Result<wgpu::ComputePipeline> {
+            built
+                .remove(name)
+                .ok_or_else(|| anyhow::anyhow!("pipeline {name} was not built"))
+        };
         Ok(Self {
-            ln: gpu.pipeline("ln", &shaders::layernorm(), "layernorm", &ln_pl)?,
-            gemm: gpu.pipeline("gemm", &gemm_f32(false, false, false), "gemm", &gemm_pl)?,
-            gemm_nt: gpu.pipeline("gemm-nt", &gemm_f32(true, false, false), "gemm", &gemm_pl)?,
-            gemm_b: gpu.pipeline("gemm-b", &gemm_f32_bias(false), "gemm", &gemm_b_pl)?,
-            gemm_f32c: gpu.pipeline("gemm-f32c", &gemm_f32_bias(true), "gemm", &gemm_b_pl)?,
-            gemm_tall: gpu.pipeline("gemm-small", &gemm_f32_small(false, false, false), "gemm", &gemm_pl)?,
-            gemm_nt_tall: gpu.pipeline("gemm-nt-small", &gemm_f32_small(true, false, false), "gemm", &gemm_pl)?,
-            gemm_b_tall: gpu.pipeline("gemm-b-small", &gemm_f32_small_bias(false), "gemm", &gemm_b_pl)?,
-            gemm_f32c_tall: gpu.pipeline("gemm-f32c-small", &gemm_f32_small_bias(true), "gemm", &gemm_b_pl)?,
-            gemm_b_relu: gpu.pipeline("gemm-b-relu", &gemm_f32_bias_relu(), "gemm", &gemm_b_pl)?,
-            gemm_b_tall_relu: gpu.pipeline("gemm-b-small-relu", &gemm_f32_small_relu(), "gemm", &gemm_b_pl)?,
-            fsmn: gpu.pipeline("fsmn", &shaders::fsmn(), "fsmn", &fsmn_pl)?,
-            fsmn_plain: gpu.pipeline("fsmn-plain", &shaders::fsmn_plain(), "fsmn_plain", &fsmn_pl)?,
-            fsmn_rows: gpu.pipeline("fsmn-rows", &shaders::fsmn_rows(), "fsmn", &fsmn_pl)?,
-            fsmn_rows_plain: gpu.pipeline(
-                "fsmn-rows-plain",
-                &shaders::fsmn_rows_plain(),
-                "fsmn_rows_plain",
-                &fsmn_pl,
-            )?,
-            split: gpu.pipeline("split", &shaders::split_qkv(), "split", &split_pl)?,
-            soft: gpu.pipeline("soft", &shaders::softmax(), "softmax", &soft_pl)?,
-            soft_plain: gpu.pipeline("soft-plain", &shaders::softmax_plain(), "softmax_plain", &soft_pl)?,
-            soft_cached: gpu.pipeline("soft-cache", &shaders::softmax_cached(), "softmax_cached", &soft_pl)?,
-            soft_cached_plain: gpu.pipeline(
-                "soft-cache-plain",
-                &shaders::softmax_cached_plain(),
-                "softmax_cached_plain",
-                &soft_pl,
-            )?,
-            merge: gpu.pipeline("merge", &shaders::merge_heads(), "merge", &merge_pl)?,
-            add: gpu.pipeline("add", &shaders::add(), "add", &add_pl)?,
-            relu: gpu.pipeline("relu", &shaders::relu(), "relu", &relu_pl)?,
-            arg: gpu.pipeline("arg", &shaders::argmax(), "argmax", &arg_pl)?,
-            fbank: gpu.pipeline("fbank", &shaders::fbank(), "fbank", &fbank_pl)?,
-            lfr: gpu.pipeline("lfr", &shaders::lfr_features(), "lfr_features", &lfr_pl)?,
+            ln: take("ln")?,
+            gemm: take("gemm")?,
+            gemm_nt: take("gemm-nt")?,
+            gemm_b: take("gemm-b")?,
+            gemm_f32c: take("gemm-f32c")?,
+            gemm_tall: take("gemm-small")?,
+            gemm_nt_tall: take("gemm-nt-small")?,
+            gemm_b_tall: take("gemm-b-small")?,
+            gemm_f32c_tall: take("gemm-f32c-small")?,
+            gemm_b_relu: take("gemm-b-relu")?,
+            gemm_b_tall_relu: take("gemm-b-small-relu")?,
+            fsmn: take("fsmn")?,
+            fsmn_plain: take("fsmn-plain")?,
+            fsmn_rows: take("fsmn-rows")?,
+            fsmn_rows_plain: take("fsmn-rows-plain")?,
+            split: take("split")?,
+            soft: take("soft")?,
+            soft_plain: take("soft-plain")?,
+            soft_cached: take("soft-cache")?,
+            soft_cached_plain: take("soft-cache-plain")?,
+            merge: take("merge")?,
+            add: take("add")?,
+            relu: take("relu")?,
+            arg: take("arg")?,
+            fbank: take("fbank")?,
+            lfr: take("lfr")?,
             ln_l,
             gemm_l,
             gemm_b_l,
