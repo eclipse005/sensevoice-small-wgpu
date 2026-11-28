@@ -10,6 +10,10 @@ publish = false
 name = "sensevoice"
 path = "src/bin/sensevoice.rs"
 
+[[bin]]
+name = "gpu_check"
+path = "src/bin/gpu_check.rs"
+
 [dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }

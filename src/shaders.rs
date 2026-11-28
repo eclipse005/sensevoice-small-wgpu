@@ -1,5 +1,33 @@
 //! Small compute shaders. The GEMM itself lives in `gemm_f32`.
 
+/// Source by shader name, for the offline naga/barrier regression tests.
+pub fn source(name: &str) -> String {
+    match name {
+        "layernorm" => layernorm(),
+        "split_qkv" => split_qkv(),
+        "merge_heads" => merge_heads(),
+        "fsmn" => fsmn(),
+        "fsmn_rows" => fsmn_rows(),
+        "fsmn_plain" => fsmn_plain(),
+        "fsmn_rows_plain" => fsmn_rows_plain(),
+        "softmax" => softmax(),
+        "softmax_cached" => softmax_cached(),
+        "softmax_plain" => softmax_plain(),
+        "softmax_cached_plain" => softmax_cached_plain(),
+        "add" => add(),
+        "relu" => relu(),
+        "argmax" => argmax(),
+        "fbank" => fbank(),
+        "lfr_features" => lfr_features(),
+        other => panic!("unknown shader {other}"),
+    }
+}
+
+/// Largest row the cached-softmax workgroup staging can hold.
+/// `red[256] + row[3584]` is 15,360 bytes, below the 16 KiB WebGPU floor.
+pub const SOFT_CACHE_MAX: u32 = 3584;
+pub const SOFT_CACHE_SMEM: u32 = (256 + SOFT_CACHE_MAX) * 4;
+
 pub fn layernorm() -> String {
     // One row is 128–140 vec4s. Four rows share a 128-thread workgroup whose
     // 32-lane row groups stage the row into shared memory with coalesced
@@ -291,6 +319,10 @@ fn softmax(@builtin(workgroup_id) wid: vec3<u32>,
         workgroupBarrier();
     }
     let maxv = red[0];
+    // All lanes must finish reading `red[0]` before lane 0 overwrites it
+    // with the partial sum. Without this, late lanes can read `sum` as
+    // `maxv` and produce inf/NaN on DX12.
+    workgroupBarrier();
     var sum = 0.0;
     for (var j: u32 = lane; j < valid; j = j + 256u) {
         if (Ids[j] == me_id) { sum = sum + exp(score_at(row, j) - maxv); }
@@ -322,7 +354,7 @@ pub fn softmax_cached() -> String {
 @group(0) @binding(1) var<uniform> cfg: SoftCfg;
 @group(0) @binding(2) var<storage, read> Ids: array<u32>;
 var<workgroup> red: array<f32, 256>;
-var<workgroup> row: array<f32, 4096>;
+var<workgroup> row: array<f32, 3584>;
 
 @compute @workgroup_size(256)
 fn softmax_cached(@builtin(workgroup_id) wid: vec3<u32>,
@@ -347,6 +379,10 @@ fn softmax_cached(@builtin(workgroup_id) wid: vec3<u32>,
         workgroupBarrier();
     }
     let maxv = red[0];
+    // All lanes must finish reading `red[0]` before lane 0 overwrites it
+    // with the partial sum. Without this, late lanes can read `sum` as
+    // `maxv` and produce inf/NaN on DX12.
+    workgroupBarrier();
     var sum = 0.0;
     for (var j: u32 = lane; j < valid; j = j + 256u) {
         if (Ids[j] == me_id) { sum = sum + exp(row[j] - maxv); }
@@ -660,6 +696,10 @@ fn softmax_plain(@builtin(workgroup_id) wid: vec3<u32>,
         workgroupBarrier();
     }
     let maxv = red[0];
+    // All lanes must finish reading `red[0]` before lane 0 overwrites it
+    // with the partial sum. Without this, late lanes can read `sum` as
+    // `maxv` and produce inf/NaN on DX12.
+    workgroupBarrier();
     var sum = 0.0;
     for (var j: u32 = lane; j < valid; j = j + 256u) {
         sum = sum + exp(score_at(row, j) - maxv);
@@ -688,7 +728,7 @@ pub fn softmax_cached_plain() -> String {
 @group(0) @binding(0) var<storage, read_write> S: array<f32>;
 @group(0) @binding(1) var<uniform> cfg: SoftCfg;
 var<workgroup> red: array<f32, 256>;
-var<workgroup> row: array<f32, 4096>;
+var<workgroup> row: array<f32, 3584>;
 
 @compute @workgroup_size(256)
 fn softmax_cached_plain(@builtin(workgroup_id) wid: vec3<u32>,
@@ -711,6 +751,10 @@ fn softmax_cached_plain(@builtin(workgroup_id) wid: vec3<u32>,
         workgroupBarrier();
     }
     let maxv = red[0];
+    // All lanes must finish reading `red[0]` before lane 0 overwrites it
+    // with the partial sum. Without this, late lanes can read `sum` as
+    // `maxv` and produce inf/NaN on DX12.
+    workgroupBarrier();
     var sum = 0.0;
     for (var j: u32 = lane; j < valid; j = j + 256u) {
         sum = sum + exp(row[j] - maxv);

@@ -13,12 +13,12 @@ use crate::ctc::{greedy, VOCAB};
 use crate::frontend::Frontend;
 use crate::gemm_f32::{
     gemm_f32, gemm_f32_bias, gemm_f32_bias_relu, gemm_f32_small, gemm_f32_small_bias,
-    gemm_f32_small_relu, GEMM_BM, GEMM_BN, GEMM_BN_SMALL, GEMM_BM_SMALL,
+    gemm_f32_small_relu, GEMM_BM, GEMM_BM_SMALL, GEMM_BN, GEMM_BN_SMALL,
 };
 use crate::gpu::{Gpu, PipeJob};
 use crate::shaders;
 use crate::tuning;
-use crate::weights::{Weights, CTC_PAD, FFN, HIDDEN, QKV};
+use crate::weights::{Weights, CTC_PAD, CTC_ROWS, FFN, HIDDEN, QKV};
 
 // The GEMM tile edge drives every GEMM dispatch, so it must track the shader's
 // own BM/BN rather than being pinned to a literal.
@@ -254,16 +254,53 @@ struct Slab {
 
 impl Slab {
     fn new(gpu: &Gpu, bytes: u64) -> Self {
-        Self { buf: gpu.storage("weights", bytes), next: 0 }
+        Self {
+            buf: gpu.storage("weights", bytes),
+            next: 0,
+        }
     }
 
     fn put(&mut self, gpu: &Gpu, data: &[f32]) -> Result<Part> {
         let size = (data.len() * 4) as u64;
-        let offset = (self.next + 255) & !255;
-        let part = Part { buf: self.buf.clone(), offset, size };
+        let offset = self.reserve(size);
+        let part = Part {
+            buf: self.buf.clone(),
+            offset,
+            size,
+        };
         gpu.upload_chunked_at(&self.buf, offset, bytemuck::cast_slice(data))?;
-        self.next = offset + size;
         Ok(part)
+    }
+
+    fn reserve(&mut self, size: u64) -> u64 {
+        let offset = (self.next + 255) & !255;
+        self.next = offset + size;
+        offset
+    }
+
+    /// Stream a tensor into a reserved slab range without materialising it
+    /// whole in host memory.
+    fn stream(
+        &mut self,
+        gpu: &Gpu,
+        f: &mut crate::safetensors::SafetensorsFile,
+        name: &str,
+    ) -> Result<Part> {
+        let n = f.numel(name)?;
+        let size = (n * 4) as u64;
+        let offset = self.reserve(size);
+        let mut done = 0u64;
+        let buf = &self.buf;
+        f.stream_f32(name, |chunk| {
+            gpu.upload_chunked_at(buf, offset + done, bytemuck::cast_slice(chunk))?;
+            done += (chunk.len() * 4) as u64;
+            Ok(())
+        })?;
+        Ok(Part {
+            buf: buf.clone(),
+            offset,
+            size,
+        })
     }
 }
 
@@ -412,7 +449,6 @@ pub struct GpuEngine {
     max_t: usize,
 }
 
-
 /// Temporary (`SVS_MEM_TRACE=1`) working-set probe for the load path.
 fn mem_probe(tag: &str) {
     if std::env::var("SVS_MEM_TRACE").ok().as_deref() != Some("1") {
@@ -443,7 +479,10 @@ fn mem_probe(tag: &str) {
                 cb: u32,
             ) -> i32;
         }
-        let mut pmc = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
+        let mut pmc = Pmc {
+            cb: std::mem::size_of::<Pmc>() as u32,
+            ..Default::default()
+        };
         unsafe {
             if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
                 eprintln!(
@@ -464,15 +503,21 @@ impl GpuEngine {
     /// (~900 MiB) while the driver grows its own upload-side footprint stacked
     /// the two peaks to ~1.5 GiB; handing the memory back layer by layer keeps
     /// the high-water mark at the model size itself.
-    pub fn new(gpu: Gpu, weights: &mut Weights, front: &Frontend) -> Result<Self> {
+    #[allow(dead_code)]
+    pub fn new(
+        gpu: Gpu,
+        weights: &mut Weights,
+        front: &Frontend,
+        cache_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let slot = (gpu.limits.min_uniform_buffer_offset_alignment as u64).max(256);
-        let max_t = max_frames(gpu.limits.max_storage_buffer_binding_size as u64);
+        let max_t = max_frames(gpu.limits.max_storage_buffer_binding_size);
         if max_t < TILE as usize {
             bail!("这张 GPU 的 storage 上限放不下一帧对齐后的注意力矩阵");
         }
         eprintln!("sensevoice: 编译 compute pipeline");
         mem_probe("before Pipes::new");
-        let pipes = Pipes::new(&gpu)?;
+        let pipes = Pipes::new(&gpu, cache_dir)?;
         mem_probe("after Pipes::new");
         eprintln!("sensevoice: 上传权重");
         let mut slab = Slab::new(&gpu, weights_bytes(weights));
@@ -492,7 +537,12 @@ impl GpuEngine {
             weights.ctc.cols,
             CTC_PAD,
         )?;
-        let ctc_b = slab_put_bias(&mut slab, &gpu, &std::mem::take(&mut weights.ctc.b), CTC_PAD)?;
+        let ctc_b = slab_put_bias(
+            &mut slab,
+            &gpu,
+            &std::mem::take(&mut weights.ctc.b),
+            CTC_PAD,
+        )?;
         // Frontend tables: the same window/mel/CMVN the CPU path uses, plus
         // the position-encoding inverse table (`add_posenc`'s `inv`, computed
         // with the same formula so the kernels stay table-driven).
@@ -549,6 +599,129 @@ impl GpuEngine {
         Ok(engine)
     }
 
+    /// Load directly from `model.safetensors`. Pipelines are compiled first;
+    /// then the header is validated and every tensor is streamed into one
+    /// pre-sized GPU slab with a <= 16 MiB reused host scratch buffer.
+    pub fn new_streaming(
+        gpu: Gpu,
+        model_dir: &std::path::Path,
+        front: &Frontend,
+    ) -> Result<(Self, Vec<f32>)> {
+        let slot = (gpu.limits.min_uniform_buffer_offset_alignment as u64).max(256);
+        let max_t = max_frames(gpu.limits.max_storage_buffer_binding_size);
+        if max_t < TILE as usize {
+            bail!("这张 GPU 的 storage 上限放不下一帧对齐后的注意力矩阵");
+        }
+        eprintln!("sensevoice: 编译 compute pipeline");
+        mem_probe("before Pipes::new");
+        let pipes = Pipes::new(&gpu, Some(model_dir))?;
+        mem_probe("after Pipes::new");
+        let mut f =
+            crate::safetensors::SafetensorsFile::open(&model_dir.join("model.safetensors"))?;
+        check_layer(&f, "encoder.encoders0.0")?;
+        for i in 0..49 {
+            let p = format!("encoder.encoders.{i}");
+            check_layer(&f, &p)?;
+        }
+        for i in 0..20 {
+            let p = format!("encoder.tp_encoders.{i}");
+            check_layer(&f, &p)?;
+        }
+        check_vector(
+            &f,
+            "embed.weight",
+            crate::weights::N_EMBED * crate::weights::EMBED_DIM,
+        )?;
+        check_vector(&f, "encoder.after_norm.weight", HIDDEN)?;
+        check_vector(&f, "encoder.after_norm.bias", HIDDEN)?;
+        check_vector(&f, "encoder.tp_norm.weight", HIDDEN)?;
+        check_vector(&f, "encoder.tp_norm.bias", HIDDEN)?;
+        check_vector(&f, "ctc.ctc_lo.weight", CTC_ROWS * HIDDEN)?;
+        check_vector(&f, "ctc.ctc_lo.bias", CTC_ROWS)?;
+        let slab_bytes = streaming_slab_bytes(&f)?;
+        eprintln!(
+            "sensevoice: 流式上传权重 ({:.1} MiB)",
+            slab_bytes as f64 / 1048576.0
+        );
+        mem_probe("before streaming upload");
+        let mut slab = Slab::new(&gpu, slab_bytes);
+        let mut layers = Vec::with_capacity(70);
+        for i in 0..50 {
+            let p = if i == 0 {
+                "encoder.encoders0.0".to_string()
+            } else {
+                format!("encoder.encoders.{}", i - 1)
+            };
+            layers.push(stream_layer(&mut slab, &gpu, &mut f, &p)?);
+        }
+        for i in 0..20 {
+            let p = format!("encoder.tp_encoders.{i}");
+            layers.push(stream_layer(&mut slab, &gpu, &mut f, &p)?);
+        }
+        macro_rules! vec_part {
+            ($name:expr) => {{
+                slab.stream(&gpu, &mut f, $name)?
+            }};
+        }
+        let after_w = vec_part!("encoder.after_norm.weight");
+        let after_b = vec_part!("encoder.after_norm.bias");
+        let tp_w = vec_part!("encoder.tp_norm.weight");
+        let tp_b = vec_part!("encoder.tp_norm.bias");
+        let ctc_w = stream_padded_weight(
+            &mut slab,
+            &gpu,
+            &mut f,
+            "ctc.ctc_lo.weight",
+            CTC_PAD,
+            HIDDEN,
+        )?;
+        let ctc_b = stream_padded_bias(&mut slab, &gpu, &mut f, "ctc.ctc_lo.bias", CTC_PAD)?;
+        let mut embed = Vec::with_capacity(crate::weights::N_EMBED * crate::weights::EMBED_DIM);
+        f.read_f32_into("embed.weight", &mut embed)?;
+        let embed_tab = up_f32(&gpu, &embed)?;
+        let win_tab = up_f32(&gpu, front.window())?;
+        let mel_tab = up_f32(&gpu, front.mel())?;
+        let cmvn_shift = up_f32(&gpu, front.cmvn_shift())?;
+        let cmvn_scale = up_f32(&gpu, front.cmvn_scale())?;
+        let half = crate::weights::EMBED_DIM / 2;
+        let log_inc = 10000f32.ln() / (half as f32 - 1.0);
+        let pos: Vec<f32> = (0..half).map(|i| (-log_inc * i as f32).exp()).collect();
+        let pos_inv = up_f32(&gpu, &pos)?;
+        let fbank_cfg = gpu.uniform("fbank-cfg", 256);
+        let lfr_cfg = gpu.uniform("lfr-cfg", 256);
+        mem_probe("after streaming upload");
+        let uni = gpu.uniform("uni", SLOTS as u64 * slot);
+        gpu.flush()?;
+        mem_probe("after flush");
+        let mut engine = Self {
+            gpu,
+            pipes,
+            layers,
+            after_w,
+            after_b,
+            tp_w,
+            tp_b,
+            ctc_w,
+            ctc_b,
+            win_tab,
+            mel_tab,
+            embed_tab,
+            cmvn_shift,
+            cmvn_scale,
+            pos_inv,
+            fbank_cfg,
+            lfr_cfg,
+            front_bg: None,
+            uni,
+            slot,
+            acts: None,
+            plan: None,
+            max_t,
+        };
+        engine.alloc_for(512.min(max_t))?;
+        Ok((engine, embed))
+    }
+
     /// Run the fbank + LFR frontend kernels for one segment and return
     /// `feat_sum`. The encoder input lands in the shared 560-wide buffer that
     /// `encode` reads.
@@ -588,7 +761,8 @@ impl GpuEngine {
                 samples.len()
             );
         }
-        self.gpu.write_at(&acts.wave, 0, bytemuck::cast_slice(samples));
+        self.gpu
+            .write_at(&acts.wave, 0, bytemuck::cast_slice(samples));
         self.gpu.write_at(
             &self.fbank_cfg,
             0,
@@ -639,7 +813,7 @@ impl GpuEngine {
                 let mut sum = 0.0f64;
                 let mut max = 0.0f32;
                 let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-                for c in raw.chunks_exact(4) {
+                for c in raw.as_chunks::<4>().0 {
                     let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     sum += f64::from(v);
                     max = max.max(v.abs());
@@ -655,7 +829,12 @@ impl GpuEngine {
     /// Run the encoder graph on whatever `run_frontend` left in the shared
     /// input buffer.
     /// Token ids for one utterance (greedy, deduplicated).
-    pub fn encode(&mut self, t: usize, n_lfr: usize, ban: Option<usize>) -> Result<(Vec<i32>, f32)> {
+    pub fn encode(
+        &mut self,
+        t: usize,
+        n_lfr: usize,
+        ban: Option<usize>,
+    ) -> Result<(Vec<i32>, f32)> {
         let (frames, fs) = self.encode_frames(t, n_lfr, ban, None)?;
         Ok((greedy(&frames), fs))
     }
@@ -704,7 +883,10 @@ impl GpuEngine {
         let t0 = std::time::Instant::now();
         let stage = tuning::rb_fused().then(|| self.gpu.stage_for(id_bytes + sum_bytes));
         let d_sf = t0.elapsed().as_secs_f64() * 1e3;
-        let guard = self.gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = self
+            .gpu
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
         // Windows TDR resets the device when one submission keeps the GPU busy
         // past ~2 s. A lost device silently turns every later dispatch into a
         // no-op, leaving `ids` all zeros and the decode empty, so the graph is
@@ -713,8 +895,8 @@ impl GpuEngine {
         // driver executes batch k while the CPU records batch k+1, which hides
         // the record cost (~8 ms over 774 dispatches) behind the GPU instead
         // of adding it in front.
-        let chunk = tuning::gpu_chunk()
-            .unwrap_or_else(|| (1_400_000 / t.max(1)).clamp(16, 2048).min(160));
+        let chunk =
+            tuning::gpu_chunk().unwrap_or_else(|| (1_400_000 / t.max(1)).clamp(16, 2048).min(160));
         // Per-dispatch timing is a diagnostic build path: it needs one compute
         // pass per dispatch, so it only runs under `SVS_GPU_PROF=1`.
         let prof = tuning::gpu_prof()
@@ -750,7 +932,7 @@ impl GpuEngine {
                     pass.set_bind_group(
                         0,
                         &self.plan.as_ref().unwrap().bgs[op.bg],
-                        &[op.slot as u32 * self.slot as u32],
+                        &[op.slot * self.slot as u32],
                     );
                     pass.dispatch_workgroups(op.x, op.y, op.z);
                 }
@@ -764,7 +946,7 @@ impl GpuEngine {
                     pass.set_bind_group(
                         0,
                         &self.plan.as_ref().unwrap().bgs[op.bg],
-                        &[op.slot as u32 * self.slot as u32],
+                        &[op.slot * self.slot as u32],
                     );
                     pass.dispatch_workgroups(op.x, op.y, op.z);
                 }
@@ -803,7 +985,7 @@ impl GpuEngine {
         };
         let (id_bytes, sum_bytes) = raw.split_at(t * 4);
         let mut feat_sum = 0.0f32;
-        for c in sum_bytes.chunks_exact(4) {
+        for c in sum_bytes.as_chunks::<4>().0 {
             feat_sum += f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         }
         if let Some(err) = pollster::block_on(guard.pop()) {
@@ -811,7 +993,7 @@ impl GpuEngine {
         }
         let d_rb = t0.elapsed().as_secs_f64() * 1e3;
         let mut frames = Vec::with_capacity(t);
-        for c in id_bytes.chunks_exact(4) {
+        for c in id_bytes.as_chunks::<4>().0 {
             frames.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         }
         if tuning::gpu_debug() {
@@ -845,7 +1027,7 @@ fn scan_f32(name: &str, bytes: &[u8]) {
     let mut ninf = 0u32;
     let mut max = 0f32;
     let mut n = 0u32;
-    for c in bytes.chunks_exact(4) {
+    for c in bytes.as_chunks::<4>().0 {
         let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         n += 1;
         if v.is_nan() {
@@ -884,7 +1066,7 @@ impl GpuEngine {
         // a full 128-row tile used to cost a whole tile of work per segment;
         // on the 50-segment 180 s_en VAD run that halved the GEMM time.
         let step = if t <= 512 { 64 } else { TILE as usize };
-        let pad = (t + step - 1) / step * step;
+        let pad = t.div_ceil(step) * step;
         if pad > self.max_t {
             bail!(
                 "这段音频有 {t} 帧（对齐到 {pad}），超过这张 GPU 单次能放下的 {} 帧。请把更短的 VAD 段通过 --vad-segments 传进来",
@@ -917,25 +1099,64 @@ impl GpuEngine {
             label: Some("fbank-bg"),
             layout: &self.pipes.fbank_l,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: acts.wave.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.win_tab.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.mel_tab.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: acts.fbank.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.fbank_cfg.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: acts.wave.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.win_tab.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.mel_tab.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: acts.fbank.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.fbank_cfg.as_entire_binding(),
+                },
             ],
         });
         let lfr = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lfr-bg"),
             layout: &self.pipes.lfr_l,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: acts.fbank.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.embed_tab.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.cmvn_shift.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.cmvn_scale.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.pos_inv.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: acts.row_sums.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: acts.in560.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: self.lfr_cfg.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: acts.fbank.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.embed_tab.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.cmvn_shift.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.cmvn_scale.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.pos_inv.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: acts.row_sums.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: acts.in560.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.lfr_cfg.as_entire_binding(),
+                },
             ],
         });
         (fbank, lfr)
@@ -989,15 +1210,22 @@ impl GpuEngine {
             .device
             .poll(wgpu::PollType::wait_indefinitely())
             .context("poll prof")?;
-        rx.recv().context("prof map cb")?.context("prof map buffer")?;
+        rx.recv()
+            .context("prof map cb")?
+            .context("prof map buffer")?;
         let view = slice.get_mapped_range()?;
         let mut ts: Vec<u64> = Vec::with_capacity(n * 2);
-        for c in view[..bytes as usize].chunks_exact(8) {
-            ts.push(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        for c in view[..bytes as usize].as_chunks::<8>().0 {
+            ts.push(u64::from_le_bytes([
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+            ]));
         }
         drop(view);
         staging.unmap();
 
+        // Timestamp queries count device ticks, not nanoseconds. Intel reports
+        // 52.083 ns/tick; assuming 1 ns makes the profile ~52x too fast.
+        let period_ns = self.gpu.queue.get_timestamp_period() as f64;
         let mut by_class: Vec<(&'static str, usize, u64)> = Vec::new();
         let mut per_op: Vec<(u64, usize)> = Vec::with_capacity(n);
         let mut total = 0u64;
@@ -1018,7 +1246,7 @@ impl GpuEngine {
         eprintln!(
             "gpu prof: {} dispatches, GPU busy {:.3} ms",
             n,
-            total as f64 / 1e6
+            total as f64 * period_ns / 1e6
         );
         by_class.sort_by_key(|e| std::cmp::Reverse(e.2));
         for (name, cnt, ns) in &by_class {
@@ -1026,7 +1254,7 @@ impl GpuEngine {
                 "  {:<10} {:>4} ops {:>9.3} ms {:>5.1}%",
                 name,
                 cnt,
-                *ns as f64 / 1e6,
+                *ns as f64 * period_ns / 1e6,
                 100.0 * *ns as f64 / tot
             );
         }
@@ -1038,7 +1266,7 @@ impl GpuEngine {
                 "  #{:<4} {:<10} {:>8.3} ms dispatch=({},{},{}) slot={}",
                 k,
                 pid_name(op.pipe),
-                *ns as f64 / 1e6,
+                *ns as f64 * period_ns / 1e6,
                 op.x,
                 op.y,
                 op.z,
@@ -1049,7 +1277,8 @@ impl GpuEngine {
         // Same-class ops can have very different shapes (gemm_b is qkv at
         // N=1536, w1 at N=2048 and the CTC head at N=25088), so a class total
         // hides which shape is actually slow. Aggregate by dispatch shape.
-        let mut by_shape: Vec<((&'static str, u32, u32, u32), usize, u64)> = Vec::new();
+        type ShapeKey = (&'static str, u32, u32, u32);
+        let mut by_shape: Vec<(ShapeKey, usize, u64)> = Vec::new();
         for (k, op) in ops.iter().enumerate() {
             let d = ts[2 * k + 1].saturating_sub(ts[2 * k]);
             let key = (pid_name(op.pipe), op.x, op.y, op.z);
@@ -1064,7 +1293,7 @@ impl GpuEngine {
         by_shape.sort_by_key(|e| std::cmp::Reverse(e.2));
         eprintln!("gpu prof: 按形状聚合（Top 20）");
         for ((name, x, y, z), cnt, ns) in by_shape.iter().take(20) {
-            let mean = *ns as f64 / 1e6 / (*cnt as f64);
+            let mean = *ns as f64 * period_ns / 1e6 / (*cnt as f64);
             eprintln!(
                 "  {:<10} ({:>3},{:>3},{:>1}) x{:<3} {:>9.3} ms  avg {:>7.3} ms  {:>5.1}%",
                 name,
@@ -1072,7 +1301,7 @@ impl GpuEngine {
                 y,
                 z,
                 cnt,
-                *ns as f64 / 1e6,
+                *ns as f64 * period_ns / 1e6,
                 mean,
                 100.0 * *ns as f64 / tot
             );
@@ -1141,7 +1370,8 @@ impl GpuEngine {
         let mut nnan = 0u32;
         let mut v0 = 0f32;
         for c in 0..VOCAB.min(row.len() / 4) {
-            let v = f32::from_le_bytes([row[c * 4], row[c * 4 + 1], row[c * 4 + 2], row[c * 4 + 3]]);
+            let v =
+                f32::from_le_bytes([row[c * 4], row[c * 4 + 1], row[c * 4 + 2], row[c * 4 + 3]]);
             if c == 0 {
                 v0 = v;
             }
@@ -1154,7 +1384,9 @@ impl GpuEngine {
         }
         let idbytes = seg(7);
         let ids_head: Vec<i32> = idbytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(12)
             .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
@@ -1195,11 +1427,34 @@ impl GpuEngine {
         for item in &plan.items {
             match item {
                 Item::Layer(layer) => {
-                    let ln1_pipe = if layer.in_dim == 560 { Pid::Ln } else { Pid::LnF32F16 };
-                    push_ln(&mut push, &mut ops, ln1_pipe, layer.ln1, layer.in_dim, pad_u)?;
+                    let ln1_pipe = if layer.in_dim == 560 {
+                        Pid::Ln
+                    } else {
+                        Pid::LnF32F16
+                    };
+                    push_ln(
+                        &mut push,
+                        &mut ops,
+                        ln1_pipe,
+                        layer.ln1,
+                        layer.in_dim,
+                        pad_u,
+                    )?;
                     push_gemm(
-                        &mut push, &mut ops, Pid::GemmB, layer.qkv, pad_u, QKV as u32,
-                        layer.in_dim, QKV as u32, 0, 0, 0, layer.in_dim, layer.in_dim, 1,
+                        &mut push,
+                        &mut ops,
+                        Pid::GemmB,
+                        layer.qkv,
+                        pad_u,
+                        QKV as u32,
+                        layer.in_dim,
+                        QKV as u32,
+                        0,
+                        0,
+                        0,
+                        layer.in_dim,
+                        layer.in_dim,
+                        1,
                     )?;
                     let fuse_add = tuning::fuse_add();
                     let fsmn_slot = push(bytemuck::bytes_of(&FsmnCfg {
@@ -1209,20 +1464,48 @@ impl GpuEngine {
                         _p1: 0,
                     }))?;
                     let fsmn_pipe = if plain { Pid::FsmnPlain } else { Pid::Fsmn };
-                    ops.push(Op { pipe: fsmn_pipe, bg: layer.fsmn, slot: fsmn_slot, x: 2, y: pad_u, z: 1 });
+                    ops.push(Op {
+                        pipe: fsmn_pipe,
+                        bg: layer.fsmn,
+                        slot: fsmn_slot,
+                        x: 2,
+                        y: pad_u,
+                        z: 1,
+                    });
                     let split_slot = push(bytemuck::bytes_of(&SplitCfg {
-                        t_pad: pad_u, t_valid: valid_u, scale,
+                        t_pad: pad_u,
+                        t_valid: valid_u,
+                        scale,
                         p: if tuning::fuse_split() { 1 } else { 0 },
                     }))?;
-                    ops.push(Op { pipe: Pid::Split, bg: plan.split, slot: split_slot, x: 1, y: 4, z: pad_u });
+                    ops.push(Op {
+                        pipe: Pid::Split,
+                        bg: plan.split,
+                        slot: split_slot,
+                        x: 1,
+                        y: 4,
+                        z: pad_u,
+                    });
                     let bsa = pad_u * 128;
                     let bsc_scores = pad_u * pad_u;
                     push_gemm(
-                        &mut push, &mut ops, Pid::Gemm, plan.qk, pad_u, pad_u, 128, pad_u,
+                        &mut push,
+                        &mut ops,
+                        Pid::Gemm,
+                        plan.qk,
+                        pad_u,
+                        pad_u,
+                        128,
+                        pad_u,
                         bsa,
                         if tuning::fuse_split() { 128 } else { bsa },
-                        bsc_scores, 128,
-                        if tuning::fuse_split() { QKV as u32 } else { 128 },
+                        bsc_scores,
+                        128,
+                        if tuning::fuse_split() {
+                            QKV as u32
+                        } else {
+                            128
+                        },
                         4,
                     )?;
                     let soft_slot = push(bytemuck::bytes_of(&SoftCfg {
@@ -1233,13 +1516,22 @@ impl GpuEngine {
                     }))?;
                     // The direct kernel re-reads the row three times; up to
                     // 4096 wide it fits in shared memory and costs one read.
-                    let soft_pipe = match (pad_u <= 4096, plain) {
+                    let cached_soft = pad_u <= shaders::SOFT_CACHE_MAX
+                        && self.gpu.caps.max_workgroup_storage >= shaders::SOFT_CACHE_SMEM;
+                    let soft_pipe = match (cached_soft, plain) {
                         (true, true) => Pid::SoftCachePlain,
                         (true, false) => Pid::SoftCached,
                         (false, true) => Pid::SoftPlain,
                         (false, false) => Pid::Soft,
                     };
-                    ops.push(Op { pipe: soft_pipe, bg: plan.soft, slot: soft_slot, x: 4 * pad_u, y: 1, z: 1 });
+                    ops.push(Op {
+                        pipe: soft_pipe,
+                        bg: plan.soft,
+                        slot: soft_slot,
+                        x: 4 * pad_u,
+                        y: 1,
+                        z: 1,
+                    });
                     // Fused: C is `ctx` (row stride HIDDEN, head offset 128);
                     // split: C is the per-head `av` buffer.
                     let (av_ldc, av_bsc) = if tuning::fuse_merge() {
@@ -1248,11 +1540,23 @@ impl GpuEngine {
                         (128, pad_u * 128)
                     };
                     push_gemm(
-                        &mut push, &mut ops, Pid::GemmNt, plan.av, pad_u, 128, pad_u, av_ldc,
+                        &mut push,
+                        &mut ops,
+                        Pid::GemmNt,
+                        plan.av,
+                        pad_u,
+                        128,
+                        pad_u,
+                        av_ldc,
                         bsc_scores,
                         if tuning::fuse_split() { 128 } else { bsa },
-                        av_bsc, pad_u,
-                        if tuning::fuse_split() { QKV as u32 } else { 128 },
+                        av_bsc,
+                        pad_u,
+                        if tuning::fuse_split() {
+                            QKV as u32
+                        } else {
+                            128
+                        },
                         4,
                     )?;
                     if !tuning::fuse_merge() {
@@ -1262,7 +1566,14 @@ impl GpuEngine {
                             _p0: 0,
                             _p1: 0,
                         }))?;
-                        ops.push(Op { pipe: Pid::Merge, bg: plan.merge, slot: merge_slot, x: 1, y: 4, z: pad_u });
+                        ops.push(Op {
+                            pipe: Pid::Merge,
+                            bg: plan.merge,
+                            slot: merge_slot,
+                            x: 1,
+                            y: 4,
+                            z: pad_u,
+                        });
                     }
                     let n_elem = pad_u * HIDDEN as u32;
                     if !fuse_add {
@@ -1283,15 +1594,50 @@ impl GpuEngine {
                         });
                     }
                     push_gemm(
-                        &mut push, &mut ops, Pid::GemmF32c, layer.outp, pad_u, HIDDEN as u32,
-                        HIDDEN as u32, HIDDEN as u32, 0, 0, 0, HIDDEN as u32, HIDDEN as u32, 1,
+                        &mut push,
+                        &mut ops,
+                        Pid::GemmF32c,
+                        layer.outp,
+                        pad_u,
+                        HIDDEN as u32,
+                        HIDDEN as u32,
+                        HIDDEN as u32,
+                        0,
+                        0,
+                        0,
+                        HIDDEN as u32,
+                        HIDDEN as u32,
+                        1,
                     )?;
-                    push_ln(&mut push, &mut ops, Pid::LnF32F16, layer.ln2, HIDDEN as u32, pad_u)?;
+                    push_ln(
+                        &mut push,
+                        &mut ops,
+                        Pid::LnF32F16,
+                        layer.ln2,
+                        HIDDEN as u32,
+                        pad_u,
+                    )?;
                     // `SVS_FUSE_RELU=0` restores the separate ReLU pass.
-                    let w1_pipe = if tuning::fuse_relu() { Pid::GemmBRelu } else { Pid::GemmB };
+                    let w1_pipe = if tuning::fuse_relu() {
+                        Pid::GemmBRelu
+                    } else {
+                        Pid::GemmB
+                    };
                     push_gemm(
-                        &mut push, &mut ops, w1_pipe, layer.w1, pad_u, FFN as u32,
-                        HIDDEN as u32, FFN as u32, 0, 0, 0, HIDDEN as u32, HIDDEN as u32, 1,
+                        &mut push,
+                        &mut ops,
+                        w1_pipe,
+                        layer.w1,
+                        pad_u,
+                        FFN as u32,
+                        HIDDEN as u32,
+                        FFN as u32,
+                        0,
+                        0,
+                        0,
+                        HIDDEN as u32,
+                        HIDDEN as u32,
+                        1,
                     )?;
                     if !tuning::fuse_relu() {
                         let relu_n = pad_u * FFN as u32;
@@ -1312,8 +1658,20 @@ impl GpuEngine {
                         });
                     }
                     push_gemm(
-                        &mut push, &mut ops, Pid::GemmF32c, layer.w2, pad_u, HIDDEN as u32,
-                        FFN as u32, HIDDEN as u32, 0, 0, 0, FFN as u32, FFN as u32, 1,
+                        &mut push,
+                        &mut ops,
+                        Pid::GemmF32c,
+                        layer.w2,
+                        pad_u,
+                        HIDDEN as u32,
+                        FFN as u32,
+                        HIDDEN as u32,
+                        0,
+                        0,
+                        0,
+                        FFN as u32,
+                        FFN as u32,
+                        1,
                     )?;
                 }
                 Item::Norm { bg, pipe } => {
@@ -1322,8 +1680,20 @@ impl GpuEngine {
             }
         }
         push_gemm(
-            &mut push, &mut ops, Pid::GemmB, plan.ctc, pad_u, CTC_PAD as u32,
-            HIDDEN as u32, CTC_PAD as u32, 0, 0, 0, HIDDEN as u32, HIDDEN as u32, 1,
+            &mut push,
+            &mut ops,
+            Pid::GemmB,
+            plan.ctc,
+            pad_u,
+            CTC_PAD as u32,
+            HIDDEN as u32,
+            CTC_PAD as u32,
+            0,
+            0,
+            0,
+            HIDDEN as u32,
+            HIDDEN as u32,
+            1,
         )?;
         let ban_id = match ban {
             Some(id) => id as u32,
@@ -1335,7 +1705,14 @@ impl GpuEngine {
             stride: CTC_PAD as u32,
             ban: ban_id,
         }))?;
-        ops.push(Op { pipe: Pid::Arg, bg: plan.arg, slot: arg_slot, x: valid_u, y: 1, z: 1 });
+        ops.push(Op {
+            pipe: Pid::Arg,
+            bg: plan.arg,
+            slot: arg_slot,
+            x: valid_u,
+            y: 1,
+            z: 1,
+        });
 
         drop(push);
         let nbytes = n as usize * slot;
@@ -1351,9 +1728,21 @@ fn push_ln(
     d: u32,
     pad: u32,
 ) -> Result<()> {
-    let slot = push(bytemuck::bytes_of(&LnCfg { d, eps: 1e-5, a: 0, b: 0 }))?;
+    let slot = push(bytemuck::bytes_of(&LnCfg {
+        d,
+        eps: 1e-5,
+        a: 0,
+        b: 0,
+    }))?;
     // Four rows per 128-thread workgroup (32 lanes each).
-    ops.push(Op { pipe, bg, slot, x: pad / 4, y: 1, z: 1 });
+    ops.push(Op {
+        pipe,
+        bg,
+        slot,
+        x: pad / 4,
+        y: 1,
+        z: 1,
+    });
     Ok(())
 }
 
@@ -1374,7 +1763,16 @@ fn push_gemm(
     ldw: u32,
     z: u32,
 ) -> Result<()> {
-    let g = GDims { n, k, ldc, bsa, bsb, bsc, lda, ldw };
+    let g = GDims {
+        n,
+        k,
+        ldc,
+        bsa,
+        bsb,
+        bsc,
+        lda,
+        ldw,
+    };
     let slot = push(bytemuck::bytes_of(&g))?;
     // Short audio leaves a 128-row tile with a grid too small to fill 15 SMs
     // (at pad = 512 an outp dispatch is 16 blocks).  The tall tile halves the
@@ -1387,8 +1785,8 @@ fn push_gemm(
     // 128x128 tile where per-block efficiency and shared-memory reuse win.
     // `SVS_TILE_SMALL=0` routes everything through the 128x128 tile.
     // Output projections (N=512, short K) re-read A 8x and W 4x under the 64x64
-// tile; the 128x128 tile halves that and still has enough blocks (the model's
-// N is 512 on every fixture, M is 256..3000).
+    // tile; the 128x128 tile halves that and still has enough blocks (the model's
+    // N is 512 on every fixture, M is 256..3000).
     // The N=512 projections (outp, w2) take the 128x128 tile only on long
     // clips: their occupancy is the binding constraint, and at m<=512 the
     // 128x128 tile leaves 16-48 of the 128 SMs idle. Measured at 30s_zh
@@ -1410,7 +1808,14 @@ fn push_gemm(
     } else {
         (pipe, GEMM_BM, GEMM_BN)
     };
-    ops.push(Op { pipe, bg, slot, x: n / bn, y: m / bm, z });
+    ops.push(Op {
+        pipe,
+        bg,
+        slot,
+        x: n / bn,
+        y: m / bm,
+        z,
+    });
     Ok(())
 }
 
@@ -1431,7 +1836,8 @@ fn max_frames(binding: u64) -> usize {
 
 impl Acts {
     fn new(gpu: &Gpu, alloc: usize) -> Result<Self> {
-        let f32b = |rows: usize, cols: usize, label: &str| gpu.storage(label, (rows * cols * 4) as u64);
+        let f32b =
+            |rows: usize, cols: usize, label: &str| gpu.storage(label, (rows * cols * 4) as u64);
         Ok(Self {
             alloc,
             in560: f32b(alloc, 560, "in"),
@@ -1460,8 +1866,21 @@ impl Acts {
 
     fn all(&self) -> [&wgpu::Buffer; 15] {
         [
-            &self.in560, &self.h0, &self.h1, &self.norm, &self.qkv, &self.ffn, &self.q, &self.k,
-            &self.v, &self.scores, &self.av, &self.ctx, &self.fsmn, &self.logits, &self.ids,
+            &self.in560,
+            &self.h0,
+            &self.h1,
+            &self.norm,
+            &self.qkv,
+            &self.ffn,
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.scores,
+            &self.av,
+            &self.ctx,
+            &self.fsmn,
+            &self.logits,
+            &self.ids,
         ]
     }
 
@@ -1484,7 +1903,9 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         i
     };
     let split = push(bind(
-        dev, &pipes.split_l, "split",
+        dev,
+        &pipes.split_l,
+        "split",
         &[
             (0, Res::Whole(&acts.qkv)),
             (1, Res::Whole(&acts.q)),
@@ -1508,23 +1929,67 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
     } else {
         Res::Whole(&acts.v)
     };
-    let qk = push(bind(dev, &pipes.gemm_l, "qk", &[(0, Res::Whole(&acts.q)), (1, k_b), (2, Res::Whole(&acts.scores))], 3, &engine.uni));
-    let soft = push(bind(dev, &pipes.soft_l, "soft", &[(0, Res::Whole(&acts.scores)), (2, Res::Whole(&acts.seg_ids))], 1, &engine.uni));
+    let qk = push(bind(
+        dev,
+        &pipes.gemm_l,
+        "qk",
+        &[
+            (0, Res::Whole(&acts.q)),
+            (1, k_b),
+            (2, Res::Whole(&acts.scores)),
+        ],
+        3,
+        &engine.uni,
+    ));
+    let soft = push(bind(
+        dev,
+        &pipes.soft_l,
+        "soft",
+        &[
+            (0, Res::Whole(&acts.scores)),
+            (2, Res::Whole(&acts.seg_ids)),
+        ],
+        1,
+        &engine.uni,
+    ));
     let av = push(bind(
-        dev, &pipes.gemm_l, "av",
+        dev,
+        &pipes.gemm_l,
+        "av",
         // The fused variant writes each head straight into `ctx` (the C stride
         // is the head offset below); `SVS_FUSE_MERGE=0` writes `acts.av` and
         // keeps the separate merge pass.
         &[
             (0, Res::Whole(&acts.scores)),
             (1, v_b),
-            (2, if tuning::fuse_merge() { Res::Whole(&acts.ctx) } else { Res::Whole(&acts.av) }),
+            (
+                2,
+                if tuning::fuse_merge() {
+                    Res::Whole(&acts.ctx)
+                } else {
+                    Res::Whole(&acts.av)
+                },
+            ),
         ],
         3,
         &engine.uni,
     ));
-    let merge = push(bind(dev, &pipes.merge_l, "merge", &[(0, Res::Whole(&acts.av)), (1, Res::Whole(&acts.ctx))], 2, &engine.uni));
-    let relu = push(bind(dev, &pipes.relu_l, "relu", &[(0, Res::Whole(&acts.ffn))], 1, &engine.uni));
+    let merge = push(bind(
+        dev,
+        &pipes.merge_l,
+        "merge",
+        &[(0, Res::Whole(&acts.av)), (1, Res::Whole(&acts.ctx))],
+        2,
+        &engine.uni,
+    ));
+    let relu = push(bind(
+        dev,
+        &pipes.relu_l,
+        "relu",
+        &[(0, Res::Whole(&acts.ffn))],
+        1,
+        &engine.uni,
+    ));
 
     let mut items = Vec::new();
     let mut src = Hid::In;
@@ -1537,13 +2002,22 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         let src_buf = acts.hid(src);
         let dst_buf = acts.hid(dst);
         let ln1 = push(bind(
-            dev, &pipes.ln_l, "ln1",
-            &[(0, Res::Whole(src_buf)), (1, Res::Part(&layer.n1w)), (2, Res::Part(&layer.n1b)), (4, Res::Whole(&acts.norm))],
+            dev,
+            &pipes.ln_l,
+            "ln1",
+            &[
+                (0, Res::Whole(src_buf)),
+                (1, Res::Part(&layer.n1w)),
+                (2, Res::Part(&layer.n1b)),
+                (4, Res::Whole(&acts.norm)),
+            ],
             3,
             &engine.uni,
         ));
         let qkv = push(bind(
-            dev, &pipes.gemm_b_l, "qkv",
+            dev,
+            &pipes.gemm_b_l,
+            "qkv",
             &[
                 (0, Res::Whole(&acts.norm)),
                 (1, Res::Part(&layer.qkv)),
@@ -1559,9 +2033,15 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         // that buffer (it was wired to `dst_buf` unconditionally before, so
         // the fallback path added a never-written buffer and produced wrong
         // tokens).
-        let fsmn_out = if tuning::fuse_add() { dst_buf } else { &acts.fsmn };
+        let fsmn_out = if tuning::fuse_add() {
+            dst_buf
+        } else {
+            &acts.fsmn
+        };
         let fsmn = push(bind(
-            dev, &pipes.fsmn_l, "fsmn",
+            dev,
+            &pipes.fsmn_l,
+            "fsmn",
             &[
                 (0, Res::Whole(&acts.qkv)),
                 (1, Res::Part(&layer.fsmn)),
@@ -1573,37 +2053,78 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
             &engine.uni,
         ));
         let add = push(bind(
-            dev, &pipes.add_l, "add",
-            &[(0, Res::Whole(src_buf)), (1, Res::Whole(&acts.fsmn)), (2, Res::Whole(dst_buf))],
+            dev,
+            &pipes.add_l,
+            "add",
+            &[
+                (0, Res::Whole(src_buf)),
+                (1, Res::Whole(&acts.fsmn)),
+                (2, Res::Whole(dst_buf)),
+            ],
             3,
             &engine.uni,
         ));
         let outp = push(bind(
-            dev, &pipes.gemm_b_l, "out",
-            &[(0, Res::Whole(&acts.ctx)), (1, Res::Part(&layer.outw)), (2, Res::Whole(dst_buf)), (4, Res::Part(&layer.outb))],
+            dev,
+            &pipes.gemm_b_l,
+            "out",
+            &[
+                (0, Res::Whole(&acts.ctx)),
+                (1, Res::Part(&layer.outw)),
+                (2, Res::Whole(dst_buf)),
+                (4, Res::Part(&layer.outb)),
+            ],
             3,
             &engine.uni,
         ));
         let ln2 = push(bind(
-            dev, &pipes.ln_l, "ln2",
-            &[(0, Res::Whole(dst_buf)), (1, Res::Part(&layer.n2w)), (2, Res::Part(&layer.n2b)), (4, Res::Whole(&acts.norm))],
+            dev,
+            &pipes.ln_l,
+            "ln2",
+            &[
+                (0, Res::Whole(dst_buf)),
+                (1, Res::Part(&layer.n2w)),
+                (2, Res::Part(&layer.n2b)),
+                (4, Res::Whole(&acts.norm)),
+            ],
             3,
             &engine.uni,
         ));
         let w1 = push(bind(
-            dev, &pipes.gemm_b_l, "w1",
-            &[(0, Res::Whole(&acts.norm)), (1, Res::Part(&layer.w1)), (2, Res::Whole(&acts.ffn)), (4, Res::Part(&layer.w1b))],
+            dev,
+            &pipes.gemm_b_l,
+            "w1",
+            &[
+                (0, Res::Whole(&acts.norm)),
+                (1, Res::Part(&layer.w1)),
+                (2, Res::Whole(&acts.ffn)),
+                (4, Res::Part(&layer.w1b)),
+            ],
             3,
             &engine.uni,
         ));
         let w2 = push(bind(
-            dev, &pipes.gemm_b_l, "w2",
-            &[(0, Res::Whole(&acts.ffn)), (1, Res::Part(&layer.w2)), (2, Res::Whole(dst_buf)), (4, Res::Part(&layer.w2b))],
+            dev,
+            &pipes.gemm_b_l,
+            "w2",
+            &[
+                (0, Res::Whole(&acts.ffn)),
+                (1, Res::Part(&layer.w2)),
+                (2, Res::Whole(dst_buf)),
+                (4, Res::Part(&layer.w2b)),
+            ],
             3,
             &engine.uni,
         ));
         items.push(Item::Layer(LayerItem {
-            ln1, qkv, fsmn, add, outp, ln2, w1, w2,
+            ln1,
+            qkv,
+            fsmn,
+            add,
+            outp,
+            ln2,
+            w1,
+            w2,
             in_dim: layer.in_dim,
             add_mode: if i == 0 { 0 } else { 1 },
         }));
@@ -1615,7 +2136,9 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
                 Hid::In => unreachable!(),
             };
             let bg = push(bind(
-                dev, &pipes.ln_l, "after",
+                dev,
+                &pipes.ln_l,
+                "after",
                 &[
                     (0, Res::Whole(acts.hid(src))),
                     (1, Res::Part(&engine.after_w)),
@@ -1625,12 +2148,17 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
                 3,
                 &engine.uni,
             ));
-            items.push(Item::Norm { bg, pipe: Pid::LnF32 });
+            items.push(Item::Norm {
+                bg,
+                pipe: Pid::LnF32,
+            });
             src = dst_h;
         }
     }
     let bg = push(bind(
-        dev, &pipes.ln_l, "tp",
+        dev,
+        &pipes.ln_l,
+        "tp",
         &[
             (0, Res::Whole(acts.hid(src))),
             (1, Res::Part(&engine.tp_w)),
@@ -1640,9 +2168,14 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         3,
         &engine.uni,
     ));
-    items.push(Item::Norm { bg, pipe: Pid::LnF32F16 });
+    items.push(Item::Norm {
+        bg,
+        pipe: Pid::LnF32F16,
+    });
     let ctc = push(bind(
-        dev, &pipes.gemm_b_l, "ctc",
+        dev,
+        &pipes.gemm_b_l,
+        "ctc",
         &[
             (0, Res::Whole(&acts.norm)),
             (1, Res::Part(&engine.ctc_w)),
@@ -1653,12 +2186,25 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         &engine.uni,
     ));
     let arg = push(bind(
-        dev, &pipes.arg_l, "arg",
+        dev,
+        &pipes.arg_l,
+        "arg",
         &[(0, Res::Whole(&acts.logits)), (2, Res::Whole(&acts.ids))],
         1,
         &engine.uni,
     ));
-    Ok(Plan { items, split, qk, soft, av, merge, relu, ctc, arg, bgs })
+    Ok(Plan {
+        items,
+        split,
+        qk,
+        soft,
+        av,
+        merge,
+        relu,
+        ctc,
+        arg,
+        bgs,
+    })
 }
 
 fn bind(
@@ -1704,7 +2250,7 @@ fn bind(
 }
 
 impl Pipes {
-    fn new(gpu: &Gpu) -> Result<Self> {
+    fn new(gpu: &Gpu, cache_dir: Option<&std::path::Path>) -> Result<Self> {
         let dev = &gpu.device;
         let ln_l = bgl(dev, "ln", &[ro(0), ro(1), ro(2), uni(3), rw(4)]);
         let gemm_l = bgl(dev, "gemm", &[ro(0), ro(1), rw(2), uni(3)]);
@@ -1748,21 +2294,66 @@ impl Pipes {
             PipeJob::new("gemm-nt", gemm_f32(true, false, false), "gemm", &gemm_pl),
             PipeJob::new("gemm-b", gemm_f32_bias(false), "gemm", &gemm_b_pl),
             PipeJob::new("gemm-f32c", gemm_f32_bias(true), "gemm", &gemm_b_pl),
-            PipeJob::new("gemm-small", gemm_f32_small(false, false, false), "gemm", &gemm_pl),
-            PipeJob::new("gemm-nt-small", gemm_f32_small(true, false, false), "gemm", &gemm_pl),
-            PipeJob::new("gemm-b-small", gemm_f32_small_bias(false), "gemm", &gemm_b_pl),
-            PipeJob::new("gemm-f32c-small", gemm_f32_small_bias(true), "gemm", &gemm_b_pl),
+            PipeJob::new(
+                "gemm-small",
+                gemm_f32_small(false, false, false),
+                "gemm",
+                &gemm_pl,
+            ),
+            PipeJob::new(
+                "gemm-nt-small",
+                gemm_f32_small(true, false, false),
+                "gemm",
+                &gemm_pl,
+            ),
+            PipeJob::new(
+                "gemm-b-small",
+                gemm_f32_small_bias(false),
+                "gemm",
+                &gemm_b_pl,
+            ),
+            PipeJob::new(
+                "gemm-f32c-small",
+                gemm_f32_small_bias(true),
+                "gemm",
+                &gemm_b_pl,
+            ),
             PipeJob::new("gemm-b-relu", gemm_f32_bias_relu(), "gemm", &gemm_b_pl),
-            PipeJob::new("gemm-b-small-relu", gemm_f32_small_relu(), "gemm", &gemm_b_pl),
+            PipeJob::new(
+                "gemm-b-small-relu",
+                gemm_f32_small_relu(),
+                "gemm",
+                &gemm_b_pl,
+            ),
             PipeJob::new("fsmn", shaders::fsmn(), "fsmn", &fsmn_pl),
             PipeJob::new("fsmn-plain", shaders::fsmn_plain(), "fsmn_plain", &fsmn_pl),
             PipeJob::new("fsmn-rows", shaders::fsmn_rows(), "fsmn", &fsmn_pl),
-            PipeJob::new("fsmn-rows-plain", shaders::fsmn_rows_plain(), "fsmn_rows_plain", &fsmn_pl),
+            PipeJob::new(
+                "fsmn-rows-plain",
+                shaders::fsmn_rows_plain(),
+                "fsmn_rows_plain",
+                &fsmn_pl,
+            ),
             PipeJob::new("split", shaders::split_qkv(), "split", &split_pl),
             PipeJob::new("soft", shaders::softmax(), "softmax", &soft_pl),
-            PipeJob::new("soft-plain", shaders::softmax_plain(), "softmax_plain", &soft_pl),
-            PipeJob::new("soft-cache", shaders::softmax_cached(), "softmax_cached", &soft_pl),
-            PipeJob::new("soft-cache-plain", shaders::softmax_cached_plain(), "softmax_cached_plain", &soft_pl),
+            PipeJob::new(
+                "soft-plain",
+                shaders::softmax_plain(),
+                "softmax_plain",
+                &soft_pl,
+            ),
+            PipeJob::new(
+                "soft-cache",
+                shaders::softmax_cached(),
+                "softmax_cached",
+                &soft_pl,
+            ),
+            PipeJob::new(
+                "soft-cache-plain",
+                shaders::softmax_cached_plain(),
+                "softmax_cached_plain",
+                &soft_pl,
+            ),
             PipeJob::new("merge", shaders::merge_heads(), "merge", &merge_pl),
             PipeJob::new("add", shaders::add(), "add", &add_pl),
             PipeJob::new("relu", shaders::relu(), "relu", &relu_pl),
@@ -1770,7 +2361,7 @@ impl Pipes {
             PipeJob::new("fbank", shaders::fbank(), "fbank", &fbank_pl),
             PipeJob::new("lfr", shaders::lfr_features(), "lfr_features", &lfr_pl),
         ];
-        let mut built = gpu.pipelines(&jobs)?;
+        let mut built = gpu.pipelines_cached(&jobs, cache_dir)?;
         let mut take = |name: &str| -> Result<wgpu::ComputePipeline> {
             built
                 .remove(name)
@@ -1861,7 +2452,11 @@ impl Pipes {
     }
 }
 
-fn bgl(device: &wgpu::Device, label: &str, entries: &[wgpu::BindGroupLayoutEntry]) -> wgpu::BindGroupLayout {
+fn bgl(
+    device: &wgpu::Device,
+    label: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries,
@@ -2039,4 +2634,189 @@ fn up_f32(gpu: &Gpu, data: &[f32]) -> Result<wgpu::Buffer> {
     let buf = gpu.storage("f32", (data.len() * 4) as u64);
     gpu.upload_chunked(&buf, bytemuck::cast_slice(data))?;
     Ok(buf)
+}
+
+fn check_vector(f: &crate::safetensors::SafetensorsFile, name: &str, want: usize) -> Result<()> {
+    let n = f.numel(name)?;
+    if n != want {
+        bail!("{name} 长度 {n}，期望 {want}");
+    }
+    Ok(())
+}
+
+fn check_layer(f: &crate::safetensors::SafetensorsFile, p: &str) -> Result<()> {
+    for suffix in [
+        "norm1.weight",
+        "norm1.bias",
+        "self_attn.linear_q_k_v.weight",
+        "self_attn.linear_q_k_v.bias",
+        "self_attn.fsmn_block.weight",
+        "self_attn.linear_out.weight",
+        "self_attn.linear_out.bias",
+        "norm2.weight",
+        "norm2.bias",
+        "feed_forward.w_1.weight",
+        "feed_forward.w_1.bias",
+        "feed_forward.w_2.weight",
+        "feed_forward.w_2.bias",
+    ] {
+        let name = format!("{p}.{suffix}");
+        if !f.contains(&name) {
+            bail!("模型缺少 {name}");
+        }
+    }
+    check_vector(f, &format!("{p}.self_attn.fsmn_block.weight"), HIDDEN * 11)?;
+    Ok(())
+}
+
+fn streaming_slab_bytes(f: &crate::safetensors::SafetensorsFile) -> Result<u64> {
+    fn a(n: usize) -> u64 {
+        ((n as u64) * 4 + 255) & !255
+    }
+    let mut total = 0u64;
+    for i in 0..70 {
+        let p = if i == 0 {
+            "encoder.encoders0.0".to_string()
+        } else if i < 50 {
+            format!("encoder.encoders.{}", i - 1)
+        } else {
+            format!("encoder.tp_encoders.{}", i - 50)
+        };
+        for suffix in [
+            "norm1.weight",
+            "norm1.bias",
+            "self_attn.linear_q_k_v.weight",
+            "self_attn.linear_q_k_v.bias",
+            "self_attn.fsmn_block.weight",
+            "self_attn.linear_out.weight",
+            "self_attn.linear_out.bias",
+            "norm2.weight",
+            "norm2.bias",
+            "feed_forward.w_1.weight",
+            "feed_forward.w_1.bias",
+            "feed_forward.w_2.weight",
+            "feed_forward.w_2.bias",
+        ] {
+            total += a(f.numel(&format!("{p}.{suffix}"))?);
+        }
+    }
+    for name in [
+        "encoder.after_norm.weight",
+        "encoder.after_norm.bias",
+        "encoder.tp_norm.weight",
+        "encoder.tp_norm.bias",
+    ] {
+        total += a(f.numel(name)?);
+    }
+    total += a(CTC_PAD * HIDDEN);
+    total += a(CTC_PAD);
+    Ok(total + 4096)
+}
+
+fn stream_layer(
+    slab: &mut Slab,
+    gpu: &Gpu,
+    f: &mut crate::safetensors::SafetensorsFile,
+    p: &str,
+) -> Result<LayerGpu> {
+    let qkv_n = f.numel(&format!("{p}.self_attn.linear_q_k_v.weight"))?;
+    let in_dim = (qkv_n / QKV) as u32;
+    let fsmn = {
+        let name = format!("{p}.self_attn.fsmn_block.weight");
+        if tuning::fsmn_tap() {
+            let mut src = Vec::new();
+            let mut taps = Vec::new();
+            f.read_f32_into(&name, &mut src)?;
+            taps.resize(HIDDEN * 11, 0.0);
+            for c in 0..HIDDEN {
+                for k in 0..11 {
+                    taps[k * HIDDEN + c] = src[c * 11 + k];
+                }
+            }
+            slab.put(gpu, &taps)?
+        } else {
+            slab.stream(gpu, f, &name)?
+        }
+    };
+    macro_rules! part {
+        ($suffix:expr) => {{
+            let name = format!("{p}.{}", $suffix);
+            slab.stream(gpu, f, &name)?
+        }};
+    }
+    Ok(LayerGpu {
+        n1w: part!("norm1.weight"),
+        n1b: part!("norm1.bias"),
+        qkv: part!("self_attn.linear_q_k_v.weight"),
+        qkv_b: part!("self_attn.linear_q_k_v.bias"),
+        fsmn,
+        outw: part!("self_attn.linear_out.weight"),
+        outb: part!("self_attn.linear_out.bias"),
+        n2w: part!("norm2.weight"),
+        n2b: part!("norm2.bias"),
+        w1: part!("feed_forward.w_1.weight"),
+        w1b: part!("feed_forward.w_1.bias"),
+        w2: part!("feed_forward.w_2.weight"),
+        w2b: part!("feed_forward.w_2.bias"),
+        in_dim,
+    })
+}
+
+fn stream_padded_bias(
+    slab: &mut Slab,
+    gpu: &Gpu,
+    f: &mut crate::safetensors::SafetensorsFile,
+    name: &str,
+    pad: usize,
+) -> Result<Part> {
+    let offset = slab.reserve((pad * 4) as u64);
+    let part = Part {
+        buf: slab.buf.clone(),
+        offset,
+        size: (pad * 4) as u64,
+    };
+    let mut done = 0usize;
+    let buf = &slab.buf;
+    f.stream_f32(name, |chunk| {
+        gpu.upload_chunked_at(buf, offset + (done * 4) as u64, bytemuck::cast_slice(chunk))?;
+        done += chunk.len();
+        Ok(())
+    })?;
+    let zero = vec![0f32; pad - done];
+    if !zero.is_empty() {
+        gpu.upload_chunked_at(buf, offset + (done * 4) as u64, bytemuck::cast_slice(&zero))?;
+    }
+    Ok(part)
+}
+
+fn stream_padded_weight(
+    slab: &mut Slab,
+    gpu: &Gpu,
+    f: &mut crate::safetensors::SafetensorsFile,
+    name: &str,
+    rows_pad: usize,
+    cols: usize,
+) -> Result<Part> {
+    let rows = f.info(name)?.shape.iter().product::<usize>() / cols;
+    let offset = slab.reserve((rows_pad * cols * 4) as u64);
+    let part = Part {
+        buf: slab.buf.clone(),
+        offset,
+        size: (rows_pad * cols * 4) as u64,
+    };
+    let mut done = 0usize;
+    let buf = &slab.buf;
+    f.stream_f32(name, |chunk| {
+        gpu.upload_chunked_at(buf, offset + (done * 4) as u64, bytemuck::cast_slice(chunk))?;
+        done += chunk.len();
+        Ok(())
+    })?;
+    if done != rows * cols {
+        bail!("{name} 流式读取长度 {} 不符，期望 {}", done, rows * cols);
+    }
+    let zero = vec![0f32; (rows_pad - rows) * cols];
+    if !zero.is_empty() {
+        gpu.upload_chunked_at(buf, offset + (done * 4) as u64, bytemuck::cast_slice(&zero))?;
+    }
+    Ok(part)
 }

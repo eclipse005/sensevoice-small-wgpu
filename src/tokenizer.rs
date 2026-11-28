@@ -122,21 +122,6 @@ fn parse_piece(msg: &[u8]) -> Result<(String, i32)> {
     Ok((piece, ty))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn official_bpe_matches_sentencepiece_control() {
-        let path = Path::new(r"D:\SenseVoiceSmall\model\SenseVoiceSmall\chn_jpn_yue_eng_ko_spectok.bpe.model");
-        let tok = load_bpe(path).unwrap();
-        assert_eq!(tok.pieces.len(), 25055);
-        assert!(!tok.control[0]);
-        assert!(tok.control[1] && tok.control[2]);
-        assert_eq!(tok.pieces[3], "\u{2581}the");
-    }
-}
-
 fn skip(data: &[u8], mut i: usize, wire: u64) -> Result<usize> {
     match wire {
         0 => {
@@ -170,4 +155,19 @@ fn varint(data: &[u8], mut i: usize) -> Result<(u64, usize)> {
         shift += 7;
     }
     bail!("varint 截断")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_bpe_matches_sentencepiece_control() {
+        let path = Path::new(r"D:\SenseVoiceSmall\model\SenseVoiceSmall\chn_jpn_yue_eng_ko_spectok.bpe.model");
+        let tok = load_bpe(path).unwrap();
+        assert_eq!(tok.pieces.len(), 25055);
+        assert!(!tok.control[0]);
+        assert!(tok.control[1] && tok.control[2]);
+        assert_eq!(tok.pieces[3], "\u{2581}the");
+    }
 }

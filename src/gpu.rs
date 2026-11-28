@@ -1,4 +1,29 @@
+use std::collections::HashMap;
+use std::path::Path;
+
 use anyhow::{bail, Context, Result};
+
+/// The capabilities that actually matter to the encoder, copied from the
+/// opened device (not guessed from the adapter name or `has_f16()`).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct DeviceCaps {
+    pub backend: wgpu::Backend,
+    pub device_type: wgpu::DeviceType,
+    pub vendor: u32,
+    pub device_id: u32,
+    pub name: String,
+    pub driver: String,
+    pub driver_info: String,
+    pub max_storage_binding: u64,
+    pub max_workgroup_storage: u32,
+    pub has_subgroup: bool,
+    pub subgroup_min_size: u32,
+    pub subgroup_max_size: u32,
+    pub has_f16: bool,
+    pub has_pipeline_cache: bool,
+    pub has_timestamp: bool,
+}
 
 pub struct Gpu {
     pub device: wgpu::Device,
@@ -6,6 +31,8 @@ pub struct Gpu {
     pub info: wgpu::AdapterInfo,
     pub limits: wgpu::Limits,
     pub features: wgpu::Features,
+    #[allow(dead_code)]
+    pub caps: DeviceCaps,
     /// Bytes staged by `write_buffer` since the last drain. It is cumulative
     /// across calls on purpose: `write_buffer` keeps the host copy until the
     /// queue drains, and a per-call counter lets the small per-tensor writes
@@ -21,10 +48,15 @@ pub struct Gpu {
 pub enum DeviceSelector {
     #[default]
     Auto,
-    Runtime { api: wgpu::Backend, index: usize },
+    Runtime {
+        api: wgpu::Backend,
+        index: usize,
+    },
     Cpu,
     Index(usize),
     Name(String),
+    Igpu,
+    Dgpu,
 }
 
 const RUNTIMES: &[(&str, wgpu::Backend)] = &[
@@ -51,8 +83,14 @@ impl DeviceSelector {
         if s.eq_ignore_ascii_case("cpu") {
             return Ok(Self::Cpu);
         }
+        if s.eq_ignore_ascii_case("igpu") {
+            return Ok(Self::Igpu);
+        }
+        if s.eq_ignore_ascii_case("dgpu") {
+            return Ok(Self::Dgpu);
+        }
         if s.eq_ignore_ascii_case("gpu") {
-            bail!("`gpu` 不是适配器名字。用 auto、vulkan、dx12，或适配器名称的一部分");
+            bail!("`gpu` 不是适配器名字。用 auto、igpu、dgpu、vulkan、dx12，或适配器名称的一部分");
         }
         if let Some(rest) = s.strip_prefix('#') {
             return Ok(Self::Index(rest.trim().parse().context("device index")?));
@@ -74,6 +112,8 @@ impl DeviceSelector {
         match self {
             Self::Auto => true,
             Self::Name(n) => info.name.to_lowercase().contains(n),
+            Self::Igpu => info.device_type == wgpu::DeviceType::IntegratedGpu,
+            Self::Dgpu => info.device_type == wgpu::DeviceType::DiscreteGpu,
             Self::Index(_) | Self::Cpu => true,
             Self::Runtime { api, .. } => info.backend == *api,
         }
@@ -117,11 +157,11 @@ async fn adapters_for(selector: &DeviceSelector) -> Vec<wgpu::Adapter> {
             let b = wgpu::Backends::from(*api);
             instance_for(b).enumerate_adapters(b).await
         }
-        // A name match tries Vulkan first: creating an instance over *every*
-        // backend costs ~585 MiB of driver working set on this machine
+        // A name/class match tries Vulkan first: creating an instance over
+        // *every* backend costs ~585 MiB of driver working set on this machine
         // (DX12/GL bring up their own runtimes), against ~55 MiB for Vulkan
-        // alone.  If nothing matches on Vulkan the caller falls back below.
-        DeviceSelector::Name(_) => {
+        // alone. If nothing matches on Vulkan the caller falls back below.
+        DeviceSelector::Name(_) | DeviceSelector::Igpu | DeviceSelector::Dgpu => {
             let vulkan = instance_for(wgpu::Backends::VULKAN)
                 .enumerate_adapters(wgpu::Backends::VULKAN)
                 .await;
@@ -166,7 +206,10 @@ fn list_names(adapters: &[wgpu::Adapter]) -> String {
         .enumerate()
         .map(|(i, a)| {
             let info = a.get_info();
-            format!("#{i} {} ({:?}, {:?})", info.name, info.backend, info.device_type)
+            format!(
+                "#{i} {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            )
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -186,12 +229,22 @@ pub fn list_devices() -> Result<Vec<String>> {
             .map(|(i, a)| {
                 let info = a.get_info();
                 let lim = a.limits();
+                let af = a.features();
+                let sg = if af.contains(wgpu::Features::SUBGROUP) {
+                    format!("{}..{}", info.subgroup_min_size, info.subgroup_max_size)
+                } else {
+                    "off".to_string()
+                };
                 format!(
-                    "#{i} {} ({:?}, {:?}) binding {} MiB",
+                    "#{i} {} ({:?}, {:?}) binding {} MiB | f16={} subgroup={} smem={} cache={}",
                     info.name,
                     info.backend,
                     info.device_type,
-                    lim.max_storage_buffer_binding_size / (1024 * 1024)
+                    lim.max_storage_buffer_binding_size / (1024 * 1024),
+                    af.contains(wgpu::Features::SHADER_F16),
+                    sg,
+                    lim.max_compute_workgroup_storage_size,
+                    af.contains(wgpu::Features::PIPELINE_CACHE),
                 )
             })
             .collect())
@@ -216,18 +269,32 @@ impl Gpu {
                 )
             })?],
             sel => {
-                let mut hits: Vec<&wgpu::Adapter> = adapters
+                let mut hits: Vec<(usize, &wgpu::Adapter)> = adapters
                     .iter()
-                    .filter(|a| sel.matches(&a.get_info()))
-                    .filter(|a| {
+                    .enumerate()
+                    .filter(|(_, a)| sel.matches(&a.get_info()))
+                    .filter(|(_, a)| {
                         !matches!(sel, DeviceSelector::Auto)
                             || device_class(a.get_info().device_type) <= 2
                     })
                     .collect();
                 if hits.is_empty() {
-                    bail!("没有匹配 {sel:?} 的适配器（可见：{}）", list_names(&adapters));
+                    bail!(
+                        "没有匹配 {sel:?} 的适配器（可见：{}）",
+                        list_names(&adapters)
+                    );
                 }
-                hits.sort_by_key(|a| rank(&a.get_info()));
+                hits.sort_by_key(|(orig_idx, a)| {
+                    let info = a.get_info();
+                    (
+                        rank(&info),
+                        info.vendor,
+                        info.device,
+                        info.name.clone(),
+                        *orig_idx,
+                    )
+                });
+                let hits: Vec<&wgpu::Adapter> = hits.into_iter().map(|(_, a)| a).collect();
                 match sel {
                     DeviceSelector::Runtime { index, .. } => {
                         vec![hits.get(*index).copied().ok_or_else(|| {
@@ -248,29 +315,53 @@ impl Gpu {
         for adapter in &candidates {
             let info = adapter.get_info();
             let limits = adapter.limits();
-            let required_features = if want_prof
-                && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY)
-            {
+            let af = adapter.features();
+            let timestamp = want_prof && af.contains(wgpu::Features::TIMESTAMP_QUERY);
+            let required = if timestamp {
                 wgpu::Features::TIMESTAMP_QUERY
             } else {
                 wgpu::Features::empty()
             };
-            match adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("sensevoice-small-wgpu"),
-                    required_features,
-                    required_limits: limits.clone(),
-                    ..Default::default()
-                })
-                .await
-            {
-                Ok((device, queue)) => {
-                    opened = Some((info, limits, device, queue));
-                    break;
+            let mut features = required;
+            if !crate::tuning::no_pipe_cache() && af.contains(wgpu::Features::PIPELINE_CACHE) {
+                features |= wgpu::Features::PIPELINE_CACHE;
+            }
+            if !crate::tuning::no_subgroup() && af.contains(wgpu::Features::SUBGROUP) {
+                features |= wgpu::Features::SUBGROUP;
+            }
+            if !crate::tuning::no_f16() && af.contains(wgpu::Features::SHADER_F16) {
+                features |= wgpu::Features::SHADER_F16;
+            }
+            let fallback = required;
+            let mut attempts = vec![features];
+            if features != fallback {
+                // One retry with only the diagnostic feature (or none) before
+                // discarding an otherwise usable adapter.
+                attempts.push(fallback);
+            }
+            let mut failed = None;
+            for feats in attempts {
+                match adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("sensevoice-small-wgpu"),
+                        required_features: feats,
+                        required_limits: limits.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok((device, queue)) => {
+                        opened = Some((info, limits, device, queue));
+                        break;
+                    }
+                    Err(e) => failed = Some(e.into()),
                 }
-                Err(e) => {
-                    skipped = Some(e.into());
-                }
+            }
+            if let Some(e) = failed {
+                skipped = Some(e);
+            }
+            if opened.is_some() {
+                break;
             }
         }
         let Some((info, limits, device, queue)) = opened else {
@@ -285,26 +376,54 @@ impl Gpu {
             );
         }
         let feats = device.features();
+        let caps = DeviceCaps {
+            backend: info.backend,
+            device_type: info.device_type,
+            vendor: info.vendor,
+            device_id: info.device,
+            name: info.name.clone(),
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+            max_storage_binding: limits.max_storage_buffer_binding_size,
+            max_workgroup_storage: limits.max_compute_workgroup_storage_size,
+            has_subgroup: feats.contains(wgpu::Features::SUBGROUP),
+            subgroup_min_size: info.subgroup_min_size,
+            subgroup_max_size: info.subgroup_max_size,
+            has_f16: feats.contains(wgpu::Features::SHADER_F16),
+            has_pipeline_cache: feats.contains(wgpu::Features::PIPELINE_CACHE),
+            has_timestamp: feats.contains(wgpu::Features::TIMESTAMP_QUERY),
+        };
         Ok(Self {
             device,
             queue,
             info,
             limits,
             features: feats,
+            caps,
             pending: std::cell::Cell::new(0),
             stage: std::cell::RefCell::new(None),
         })
     }
 
     pub fn describe(&self) -> String {
+        let c = &self.caps;
+        let sg = if c.has_subgroup {
+            format!("{}..{}", c.subgroup_min_size, c.subgroup_max_size)
+        } else {
+            "off".to_string()
+        };
         format!(
-            "{} ({:?}, {:?}) | {} {} | binding {} MiB",
-            self.info.name,
-            self.info.backend,
-            self.info.device_type,
-            self.info.driver,
-            self.info.driver_info,
-            self.limits.max_storage_buffer_binding_size / (1024 * 1024)
+            "{} ({:?}, {:?}) | {} {} | binding {} MiB | f16={} subgroup={} smem={} cache={}",
+            c.name,
+            c.backend,
+            c.device_type,
+            c.driver,
+            c.driver_info,
+            c.max_storage_binding / (1024 * 1024),
+            c.has_f16,
+            sg,
+            c.max_workgroup_storage,
+            c.has_pipeline_cache,
         )
     }
 
@@ -341,7 +460,7 @@ impl Gpu {
     /// [`Self::upload_chunked`] into a byte offset of a larger buffer (the
     /// weight slab).
     pub fn upload_chunked_at(&self, buf: &wgpu::Buffer, at: u64, data: &[u8]) -> Result<()> {
-        const CHUNK: usize = 8 << 20;
+        const CHUNK: usize = 32 << 20;
         for (i, piece) in data.chunks(CHUNK).enumerate() {
             self.queue.write_buffer(buf, at + (i * CHUNK) as u64, piece);
             let pending = self.pending.get() + piece.len();
@@ -476,62 +595,157 @@ impl Gpu {
         Ok(out)
     }
 
-
-    /// 一批管线并行建（键是 label）。
-    ///
-    /// 每条作业彼此独立（同一个 device、不共享 bind group），重活在驱动侧编译，
-    /// 就在调用线程上跑、不持锁 —— 所以这是装载里唯一能按核数摊平的阶段。
-    ///
-    /// 实测（同机同卡，24 条 shader）：逐条 6.4 s，铺到 20 个线程 1.15 s。
-    /// 本 crate 的编码器是 26 条。
+    /// Build all pipelines, optionally reusing a persisted Vulkan pipeline
+    /// cache. `cache_dir` is the model directory; the cache lives in its
+    /// `.pipeline_cache` subdirectory.
+    #[allow(dead_code)]
     pub fn pipelines(
         &self,
         jobs: &[PipeJob<'_>],
-    ) -> Result<std::collections::HashMap<String, wgpu::ComputePipeline>> {
+    ) -> Result<HashMap<String, wgpu::ComputePipeline>> {
+        self.pipelines_cached(jobs, None)
+    }
+
+    pub fn pipelines_cached(
+        &self,
+        jobs: &[PipeJob<'_>],
+        cache_dir: Option<&Path>,
+    ) -> Result<HashMap<String, wgpu::ComputePipeline>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         if jobs.is_empty() {
-            return Ok(std::collections::HashMap::new());
+            return Ok(HashMap::new());
         }
         let device = self.device.clone();
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .min(jobs.len());
+        // wgpu-hal's GLES backend has one non-reentrant context lock; creating
+        // pipelines from several threads panics there. Other backends keep the
+        // measured parallel build.
+        let workers = if self.info.backend == wgpu::Backend::Gl {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(jobs.len())
+        };
+        let (pipe_cache, cache_path, existing) = if self.caps.has_pipeline_cache
+            && !crate::tuning::no_pipe_cache()
+            && cache_dir.is_some()
+        {
+            let hash = self.pipeline_hash(jobs);
+            let name = format!(
+                "svs_{}_{:04x}_{:04x}_{:016x}.bin",
+                format!("{:?}", self.caps.backend).to_lowercase(),
+                self.caps.vendor,
+                self.caps.device_id,
+                hash
+            );
+            let dir = cache_dir.map(|p| p.join(".pipeline_cache"));
+            let dir = ensure_cache_dir(dir);
+            let path = dir.join(name);
+            let existing = std::fs::read(&path).ok().filter(|b| !b.is_empty());
+            let cache = unsafe {
+                self.device
+                    .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("svs-pipe-cache"),
+                        data: existing.as_deref(),
+                        fallback: true,
+                    })
+            };
+            (Some(cache), Some(path), existing)
+        } else {
+            (None, None, None)
+        };
+        let cache = pipe_cache.as_ref();
         let next = AtomicUsize::new(0);
-        let slots: Vec<std::sync::OnceLock<Result<wgpu::ComputePipeline>>> =
-            (0..jobs.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let slots: Vec<std::sync::OnceLock<Result<wgpu::ComputePipeline>>> = (0..jobs.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(i) else { break };
                     let built =
-                        build_pipeline(&device, job.label, &job.wgsl, job.entry, job.layout);
+                        build_pipeline(&device, job.label, &job.wgsl, job.entry, job.layout, cache);
                     let _ = slots[i].set(built);
                 });
             }
         });
-        let mut out = std::collections::HashMap::with_capacity(jobs.len());
+        let mut out = HashMap::with_capacity(jobs.len());
         for (slot, job) in slots.into_iter().zip(jobs) {
-            let pipe = slot.into_inner().expect("every job is picked up by a worker")?;
+            let pipe = slot
+                .into_inner()
+                .expect("every job is picked up by a worker")?;
             if out.insert(job.label.to_string(), pipe).is_some() {
                 anyhow::bail!("duplicate pipeline label {:?}", job.label);
             }
         }
+        if let (Some(cache), Some(path)) = (pipe_cache.as_ref(), cache_path.as_ref()) {
+            if let Some(data) = cache.get_data() {
+                if !data.is_empty() && existing.as_deref() != Some(data.as_slice()) {
+                    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+                    if std::fs::write(&tmp, &data)
+                        .and_then(|()| std::fs::rename(&tmp, path))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+        }
         Ok(out)
+    }
+
+    fn pipeline_hash(&self, jobs: &[PipeJob<'_>]) -> u64 {
+        let c = &self.caps;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&(c.vendor as u64).to_le_bytes());
+        mix(&(c.device_id as u64).to_le_bytes());
+        mix(format!("{:?}", c.backend).as_bytes());
+        mix(c.driver.as_bytes());
+        mix(c.driver_info.as_bytes());
+        mix(env!("CARGO_PKG_VERSION").as_bytes());
+        for job in jobs {
+            mix(&(job.label.len() as u64).to_le_bytes());
+            mix(job.label.as_bytes());
+            mix(&(job.entry.len() as u64).to_le_bytes());
+            mix(job.entry.as_bytes());
+            mix(&(job.wgsl.len() as u64).to_le_bytes());
+            mix(job.wgsl.as_bytes());
+        }
+        hash
     }
 }
 
-/// 在 `device` 上建一条管线。
-///
-/// 自由函数而不是方法：[`Gpu::pipelines`] 要把构建铺到多个线程上，而 `Gpu` 带
-/// `Cell`/`RefCell`、不是 `Sync` —— 能安全共享的只有 `wgpu::Device`。
+fn ensure_cache_dir(dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    let fallback = std::env::temp_dir().join("svs-pipeline-cache");
+    for candidate in dir.into_iter().chain(std::iter::once(fallback)) {
+        if std::fs::create_dir_all(&candidate).is_err() {
+            continue;
+        }
+        let probe = candidate.join(format!("svs-write-test-{}", std::process::id()));
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return candidate;
+        }
+    }
+    std::env::temp_dir().join("svs-pipeline-cache")
+}
+
+/// Build one pipeline on the calling thread.
 fn build_pipeline(
     device: &wgpu::Device,
     label: &str,
     wgsl: &str,
     entry: &str,
     layout: &wgpu::PipelineLayout,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> Result<wgpu::ComputePipeline> {
     let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -544,7 +758,7 @@ fn build_pipeline(
         module: &module,
         entry_point: Some(entry),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     });
     if let Some(e) = pollster::block_on(guard.pop()) {
         bail!("pipeline {label} 校验失败: {e}");

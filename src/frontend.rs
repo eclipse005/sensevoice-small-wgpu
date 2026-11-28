@@ -207,7 +207,7 @@ fn mel_banks() -> Vec<f32> {
 
 pub fn apply_lfr(frames: &[f32], t0: usize) -> Vec<f32> {
     assert_eq!(frames.len(), t0 * MEL_BINS);
-    let t_lfr = (t0 + LFR_N - 1) / LFR_N;
+    let t_lfr = t0.div_ceil(LFR_N);
     let left = (LFR_M - 1) / 2;
     let mut padded = Vec::with_capacity((t0 + left + 8) * MEL_BINS);
     for _ in 0..left {
@@ -253,8 +253,8 @@ pub fn add_posenc(x: &mut [f32], t: usize, depth: usize) {
     let half = depth / 2;
     let log_inc = 10000f32.ln() / (half as f32 - 1.0);
     let mut inv = vec![0f32; half];
-    for i in 0..half {
-        inv[i] = (-log_inc * i as f32).exp();
+    for (i, slot) in inv.iter_mut().enumerate() {
+        *slot = (-log_inc * i as f32).exp();
     }
     for pos in 1..=t {
         let row = &mut x[(pos - 1) * depth..pos * depth];
@@ -348,7 +348,7 @@ mod tests {
         let prep = front.prepare(&samples, &embed, 0, 14).unwrap();
         assert_eq!(prep.n_lfr, 250);
         assert_eq!(prep.t, 254);
-        let gold = 3235.64599609375f32;
+        let gold = 3_235.646_f32;
         let d = (prep.feat_sum - gold).abs();
         // Sinc resample accumulates in f32, so the sum is a few ulps off torch.
         assert!(d < 5e-2, "feat_sum {} gold {gold} delta {d}", prep.feat_sum);

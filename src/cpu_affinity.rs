@@ -36,7 +36,7 @@ pub(crate) fn pin_to_l1_extreme(prefer_small: bool) -> usize {
                 saved = prev;
             }
             let Some(size) = l1d_bytes() else { continue };
-            if best.map_or(true, |(_, b)| {
+            if best.is_none_or(|(_, b)| {
                 if prefer_small {
                     size < b
                 } else {

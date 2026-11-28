@@ -137,10 +137,9 @@ fn check_gold(path: &std::path::Path, got: &sensevoice_small_wgpu::Transcript) -
     }
     let mut bad = Vec::new();
     if ids != gold.token_ids {
-        let n = ids.len().min(gold.token_ids.len());
         let mut at = None;
-        for i in 0..n {
-            if ids[i] != gold.token_ids[i] {
+        for (i, (&got_id, &gold_id)) in ids.iter().zip(gold.token_ids.iter()).enumerate() {
+            if got_id != gold_id {
                 at = Some(i);
                 break;
             }
@@ -303,7 +302,7 @@ VAD 模型不内置。不传段就转写整段；传段就按段切。超过 GPU
   --wav FILE           wav / mp3 / flac。非 16 kHz 用 torchaudio 默认 sinc 重采样
   --lang NAME          auto|zh|en|yue|ja|ko|nospeech，默认 auto
   --itn / --no-itn     默认开启 ITN（withitn）
-  --device SPEC        auto|cpu|vulkan[:i]|dx12|metal|#n|名称子串，默认 auto
+  --device SPEC        auto|cpu|igpu|dgpu|vulkan[:i]|dx12|metal|gl|#n|名称子串，默认 auto
   --vad-segments JSON  [[start_ms,end_ms],...] 或 [{"start_ms":..,"end_ms":..}]
                        以 @ 开头则从文件读取
   --merge-ms N         默认 0，不改写传入的段。15000 才走官方 merge_vad

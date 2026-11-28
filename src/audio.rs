@@ -65,8 +65,8 @@ fn resample_sinc(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     let base = base64 as f32;
     let idx_len = (2 * width + orig as i32) as usize;
     let mut idx = vec![0f32; idx_len];
-    for i in 0..idx_len {
-        idx[i] = (-width + i as i32) as f32 / orig as f32;
+    for (i, slot) in idx.iter_mut().enumerate() {
+        *slot = (-width + i as i32) as f32 / orig as f32;
     }
     let mut kernels = vec![0f32; new as usize * idx_len];
     let pi = std::f32::consts::PI;
@@ -94,7 +94,7 @@ fn resample_sinc(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     let target = ratio.ceil() as usize;
     let mut y = vec![0f32; target];
     let new_u = new as usize;
-    for n in 0..target.min(total) {
+    for (n, slot) in y.iter_mut().enumerate().take(target.min(total)) {
         let time = n / new_u;
         let ch = n % new_u;
         let start = time * stride;
@@ -103,7 +103,7 @@ fn resample_sinc(x: &[f32], from: u32, to: u32) -> Vec<f32> {
         for k in 0..idx_len {
             acc += padded[start + k] * kern[k];
         }
-        y[n] = acc;
+        *slot = acc;
     }
     y
 }

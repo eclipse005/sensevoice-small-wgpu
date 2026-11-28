@@ -187,7 +187,7 @@ pub fn read_tags(raw: &str) -> Tags {
             break;
         }
     }
-    if let Some(v) = found.get(0) {
+    if let Some(v) = found.first() {
         tags.language = v.clone();
     }
     if let Some(v) = found.get(1) {

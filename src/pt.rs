@@ -33,7 +33,7 @@ pub fn load_state_dict(path: &Path) -> Result<HashMap<String, Tensor>> {
             );
         }
         let mut data = Vec::with_capacity(numel);
-        for c in bytes[..numel * 4].chunks_exact(4) {
+        for c in bytes[..numel * 4].as_chunks::<4>().0 {
             data.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         }
         out.insert(name, Tensor { shape: rec.shape, data });
@@ -193,11 +193,11 @@ fn unpickle(data: &[u8]) -> Result<HashMap<String, Rec>> {
                 let mark = stack.iter().rposition(|v| matches!(v, V::Mark)).context("SETITEMS 没有 MARK")?;
                 let items: Vec<V> = stack.drain(mark + 1..).collect();
                 stack.pop();
-                if items.len() % 2 != 0 {
+                if !items.len().is_multiple_of(2) {
                     bail!("SETITEMS 键值不成对");
                 }
                 let dict = stack.last().context("SETITEMS 没有字典")?.clone();
-                for pair in items.chunks_exact(2) {
+                for pair in items.as_chunks::<2>().0 {
                     dict_insert(&dict, pair[0].clone(), pair[1].clone())?;
                 }
             }

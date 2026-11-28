@@ -95,7 +95,9 @@ pub fn bias_fold() -> bool {
 /// `encoder_cpu::freeze_gemm_tiling` for why the value must be fixed before
 /// the first GEMM.
 pub fn gemm_cache_mode() -> Option<String> {
-    std::env::var("SVS_GEMM_CACHE").ok().filter(|v| !v.is_empty())
+    std::env::var("SVS_GEMM_CACHE")
+        .ok()
+        .filter(|v| !v.is_empty())
 }
 
 /// `SVS_FUSE_RELU=0` falls back to the separate ReLU pass after `w1`
@@ -204,6 +206,28 @@ pub fn gpu_stop() -> usize {
 /// `SVS_GPU_DUMP_OPS=1`: print every recorded op.
 pub fn gpu_dump_ops() -> bool {
     env_eq1("SVS_GPU_DUMP_OPS")
+}
+
+/// `SVS_NO_PIPE_CACHE=1`: do not request `Features::PIPELINE_CACHE` or load a
+/// persisted cache. Pipelines are still compiled exactly as before.
+pub fn no_pipe_cache() -> bool {
+    env_eq1("SVS_NO_PIPE_CACHE")
+}
+
+/// `SVS_NO_SUBGROUP=1`: do not request `Features::SUBGROUP`.
+pub fn no_subgroup() -> bool {
+    env_eq1("SVS_NO_SUBGROUP")
+}
+
+/// `SVS_NO_F16=1`: do not request `Features::SHADER_F16`.
+pub fn no_f16() -> bool {
+    env_eq1("SVS_NO_F16")
+}
+
+/// `SVS_USE_PT=1`: force the legacy `model.pt` loader even when a
+/// `model.safetensors` is present.
+pub fn use_pt() -> bool {
+    env_eq1("SVS_USE_PT")
 }
 
 /// `SVS_GPU_DEBUG=1`: scan the intermediate activations after the run.
