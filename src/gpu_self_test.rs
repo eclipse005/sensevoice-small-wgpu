@@ -1143,278 +1143,476 @@ fn check_gemm(
 }
 
 fn check_gemms(gpu: &Gpu) -> Result<()> {
-    // Full 128x128 and 64x64 tiles, plain / transb / beta / bias / bias+relu,
-    // batched z=4, strided ldw, and an L49-scale outlier amplitude.
-    check_gemm(
-        gpu,
-        "gemm128",
-        gemm_f32::gemm_f32(false, false, false),
-        false,
-        false,
-        false,
-        false,
-        128,
-        128,
-        64,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-transb",
-        gemm_f32::gemm_f32(true, false, false),
-        true,
-        false,
-        false,
-        false,
-        128,
-        128,
-        64,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-beta",
-        gemm_f32::gemm_f32(false, true, false),
-        false,
-        true,
-        false,
-        false,
-        128,
-        128,
-        64,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-bias",
-        gemm_f32::gemm_f32_bias(false),
-        false,
-        false,
-        true,
-        false,
-        128,
-        128,
-        64,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-bias-beta",
-        gemm_f32::gemm_f32_bias(true),
-        false,
-        true,
-        true,
-        false,
-        128,
-        128,
-        64,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-bias-relu",
-        gemm_f32::gemm_f32_bias_relu(),
-        false,
-        false,
-        true,
-        true,
-        128,
-        128,
-        64,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-batch",
-        gemm_f32::gemm_f32(false, false, false),
-        false,
-        false,
-        false,
-        false,
-        128,
-        128,
-        64,
-        4,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-ldw",
-        gemm_f32::gemm_f32(false, false, false),
-        false,
-        false,
-        false,
-        false,
-        128,
-        128,
-        64,
-        1,
-        8,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm128-l49",
-        gemm_f32::gemm_f32(false, false, false),
-        false,
-        false,
-        false,
-        false,
-        128,
-        128,
-        64,
-        1,
-        0,
-        78_505.48,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm64",
-        gemm_f32::gemm_f32_small(false, false, false),
-        false,
-        false,
-        false,
-        false,
-        64,
-        64,
-        32,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm64-transb",
-        gemm_f32::gemm_f32_small(true, false, false),
-        true,
-        false,
-        false,
-        false,
-        64,
-        64,
-        32,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm64-beta",
-        gemm_f32::gemm_f32_small(false, true, false),
-        false,
-        true,
-        false,
-        false,
-        64,
-        64,
-        32,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm64-bias",
-        gemm_f32::gemm_f32_small_bias(false),
-        false,
-        false,
-        true,
-        false,
-        64,
-        64,
-        32,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm64-bias-beta",
-        gemm_f32::gemm_f32_small_bias(true),
-        false,
-        true,
-        true,
-        false,
-        64,
-        64,
-        32,
-        1,
-        0,
-        1.0,
-    )?;
-    check_gemm(
-        gpu,
-        "gemm64-relu",
-        gemm_f32::gemm_f32_small_relu(),
-        false,
-        false,
-        true,
-        true,
-        64,
-        64,
-        32,
-        1,
-        0,
-        1.0,
-    )?;
+    let cases = [
+        (
+            "gemm128",
+            gemm_f32::gemm_f32(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-transb",
+            gemm_f32::gemm_f32(true, false, false),
+            true,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-beta",
+            gemm_f32::gemm_f32(false, true, false),
+            false,
+            true,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-bias",
+            gemm_f32::gemm_f32_bias(false),
+            false,
+            false,
+            true,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-bias-beta",
+            gemm_f32::gemm_f32_bias(true),
+            false,
+            true,
+            true,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-bias-relu",
+            gemm_f32::gemm_f32_bias_relu(),
+            false,
+            false,
+            true,
+            true,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-batch",
+            gemm_f32::gemm_f32(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            4,
+            0,
+            1.0,
+        ),
+        (
+            "gemm128-ldw",
+            gemm_f32::gemm_f32(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            8,
+            1.0,
+        ),
+        (
+            "gemm128-l49",
+            gemm_f32::gemm_f32(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            78_505.48,
+        ),
+        (
+            "gemm64",
+            gemm_f32::gemm_f32_small(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm64-transb",
+            gemm_f32::gemm_f32_small(true, false, false),
+            true,
+            false,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm64-beta",
+            gemm_f32::gemm_f32_small(false, true, false),
+            false,
+            true,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm64-bias",
+            gemm_f32::gemm_f32_small_bias(false),
+            false,
+            false,
+            true,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm64-bias-beta",
+            gemm_f32::gemm_f32_small_bias(true),
+            false,
+            true,
+            true,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm64-relu",
+            gemm_f32::gemm_f32_small_relu(),
+            false,
+            false,
+            true,
+            true,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-lowreg",
+            gemm_f32::gemm_f32_lowreg(false, false, false, false),
+            false,
+            false,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-lowreg-beta",
+            gemm_f32::gemm_f32_lowreg(false, true, false, false),
+            false,
+            true,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-lowreg-bias",
+            gemm_f32::gemm_f32_lowreg(false, false, true, false),
+            false,
+            false,
+            true,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-lowreg-bias-beta",
+            gemm_f32::gemm_f32_lowreg(false, true, true, false),
+            false,
+            true,
+            true,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-lowreg-relu",
+            gemm_f32::gemm_f32_lowreg(false, false, true, true),
+            false,
+            false,
+            true,
+            true,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-lowreg-transb",
+            gemm_f32::gemm_f32_lowreg(true, false, false, false),
+            true,
+            false,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy",
+            gemm_f32::gemm_f32_legacy(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-transb",
+            gemm_f32::gemm_f32_legacy(true, false, false),
+            true,
+            false,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-beta",
+            gemm_f32::gemm_f32_legacy(false, true, false),
+            false,
+            true,
+            false,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-bias",
+            gemm_f32::gemm_f32_legacy_bias(false),
+            false,
+            false,
+            true,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-bias-beta",
+            gemm_f32::gemm_f32_legacy_bias(true),
+            false,
+            true,
+            true,
+            false,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-bias-relu",
+            gemm_f32::gemm_f32_legacy_bias_relu(),
+            false,
+            false,
+            true,
+            true,
+            128,
+            128,
+            64,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-small",
+            gemm_f32::gemm_f32_legacy_small(false, false, false),
+            false,
+            false,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-small-transb",
+            gemm_f32::gemm_f32_legacy_small(true, false, false),
+            true,
+            false,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-small-beta",
+            gemm_f32::gemm_f32_legacy_small(false, true, false),
+            false,
+            true,
+            false,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-small-bias",
+            gemm_f32::gemm_f32_legacy_small_bias(false),
+            false,
+            false,
+            true,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-small-bias-beta",
+            gemm_f32::gemm_f32_legacy_small_bias(true),
+            false,
+            true,
+            true,
+            false,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+        (
+            "gemm-legacy-small-relu",
+            gemm_f32::gemm_f32_legacy_small_relu(),
+            false,
+            false,
+            true,
+            true,
+            64,
+            64,
+            32,
+            1,
+            0,
+            1.0,
+        ),
+    ];
+    for (label, src, transb, beta, bias, relu, m, n, k, batches, ldw_pad, scale) in cases {
+        check_gemm(
+            gpu, label, src, transb, beta, bias, relu, m, n, k, batches, ldw_pad, scale,
+        )?;
+    }
     Ok(())
-}
-
-fn f32_to_f16_bits(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let mut frac = b & 0x7f_ffff;
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        frac |= 0x80_0000;
-        let shift = (14 - exp) as u32;
-        let mut half_frac = frac >> shift;
-        if frac & ((1u32 << shift) - 1) != 0 {
-            half_frac += 1;
-        }
-        return sign | (half_frac as u16);
-    }
-    if exp >= 31 {
-        return sign | 0x7c00;
-    }
-    let mut h = sign | ((exp as u16) << 10) | ((frac >> 13) as u16);
-    if frac & 0x1fff > 0x1000 {
-        h = h.wrapping_add(1);
-    }
-    h
-}
-
-fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let frac = (h & 0x3ff) as u32;
-    if exp == 0 {
-        return sign * (frac as f32) * 2.0f32.powi(-24);
-    }
-    if exp == 31 {
-        return if frac == 0 {
-            sign * f32::INFINITY
-        } else {
-            f32::NAN
-        };
-    }
-    sign * (1.0 + frac as f32 / 1024.0) * 2.0f32.powi(exp - 15)
 }
 
 fn check_f16_widen(gpu: &Gpu) -> Result<()> {
@@ -1440,7 +1638,7 @@ fn widen(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wf = pattern(0xF00, n * 4, 0.5);
     let mut wbits = Vec::with_capacity(n * 4);
     for v in &wf {
-        wbits.push(f32_to_f16_bits(*v));
+        wbits.push(gemm_f32::f32_to_f16_checked(*v)?);
     }
     let mut wbytes = Vec::with_capacity(n * 8);
     for b in &wbits {
@@ -1474,9 +1672,206 @@ fn widen(@builtin(global_invocation_id) gid: vec3<u32>) {
     )?;
     let got = read_f32(gpu, &y, n * 4)?;
     let want: Vec<f32> = (0..n * 4)
-        .map(|i| x[i] * f16_bits_to_f32(wbits[i]))
+        .map(|i| x[i] * gemm_f32::f16_bits_to_f32(wbits[i]))
         .collect();
-    assert_close("f16 widening", &got, &want, 1e-4, 1.0e-3)
+    assert_close("f16 widening", &got, &want, 1e-4, 1.0e-3)?;
+    check_f16w_gemms(gpu)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_f16w_gemm(
+    gpu: &Gpu,
+    label: &str,
+    wgsl: String,
+    beta: bool,
+    bias: bool,
+    relu: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let lda = k;
+    let ldw = k;
+    let ldc = n;
+    let scale = 0.5f32;
+    let mut a = pattern(0xA10, m * k, scale);
+    for row in 0..m {
+        for col in 0..k {
+            if (row + col) % 17 == 0 {
+                let sign = if row % 2 == 0 { 1.0 } else { -1.0 };
+                a[row * k + col] = sign * 78_505.48;
+            }
+        }
+    }
+    let w = pattern(0xB10, n * k, scale);
+    let mut wbits = Vec::with_capacity(w.len());
+    gemm_f32::f32_slice_to_f16_checked(&w, &mut wbits)?;
+    let c0 = pattern(0xC10, m * n, scale * 0.01);
+    let bias_v = pattern(0xD10, n, scale * 0.001);
+    let a_buf = storage_f32(gpu, "f16w-gemm-a", &a)?;
+    let w_buf = storage_bytes(gpu, "f16w-gemm-w", bytemuck::cast_slice::<u16, u8>(&wbits))?;
+    let c_buf = storage_f32(gpu, "f16w-gemm-c", &c0)?;
+    let bias_buf = storage_f32(gpu, "f16w-gemm-bias", &bias_v)?;
+    let gd = Gdims {
+        n: n as u32,
+        k: k as u32,
+        ldc: ldc as u32,
+        bsa: (m * k) as u32,
+        bsb: (n * k * 2) as u32,
+        bsc: (m * n) as u32,
+        lda: lda as u32,
+        ldw: ldw as u32,
+    };
+    let cfg = uniform(gpu, bytemuck::bytes_of(&gd))?;
+    let mut binds = vec![
+        (0u32, Bind::Ro(&a_buf)),
+        (1, Bind::Ro(&w_buf)),
+        (2, Bind::Rw(&c_buf)),
+        (3, Bind::Uni(&cfg)),
+    ];
+    if bias {
+        binds.push((4, Bind::Ro(&bias_buf)));
+    }
+    let (bm, bn) = if n == 64 && m == 64 {
+        (64, 64)
+    } else {
+        (128, 128)
+    };
+    dispatch(
+        gpu,
+        label,
+        wgsl,
+        "gemm",
+        &binds,
+        ((n / bn) as u32, (m / bm) as u32, 1),
+    )?;
+    let got = read_f32(gpu, &c_buf, m * n)?;
+    let mut want = vec![0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0f32;
+            for kk in 0..k {
+                acc += a[row * k + kk] * gemm_f32::f16_bits_to_f32(wbits[col * k + kk]);
+            }
+            if bias {
+                acc += bias_v[col];
+            }
+            if beta {
+                acc += c0[row * n + col];
+            }
+            if relu {
+                acc = acc.max(0.0);
+            }
+            want[row * n + col] = acc;
+        }
+    }
+    let max_want = want.iter().copied().fold(0f32, f32::max);
+    if m == 128 && k == 64 {
+        assert!(
+            max_want > 65_504.0,
+            "{label}: reference never exceeds f16 range"
+        );
+    }
+    assert_close(label, &got, &want, 8.0, 2.0e-4)
+}
+
+fn check_f16w_gemms(gpu: &Gpu) -> Result<()> {
+    let cases = [
+        (
+            "gemm-f16w-bias",
+            gemm_f32::gemm_f16w_bias(false),
+            false,
+            true,
+            false,
+            128,
+            128,
+            64,
+        ),
+        (
+            "gemm-f16w-bias-beta",
+            gemm_f32::gemm_f16w_bias(true),
+            true,
+            true,
+            false,
+            128,
+            128,
+            64,
+        ),
+        (
+            "gemm-f16w-bias-relu",
+            gemm_f32::gemm_f16w_bias_relu(),
+            false,
+            true,
+            true,
+            128,
+            128,
+            64,
+        ),
+        (
+            "gemm-f16w-small-bias",
+            gemm_f32::gemm_f16w_small_bias(false),
+            false,
+            true,
+            false,
+            64,
+            64,
+            32,
+        ),
+        (
+            "gemm-f16w-small-bias-beta",
+            gemm_f32::gemm_f16w_small_bias(true),
+            true,
+            true,
+            false,
+            64,
+            64,
+            32,
+        ),
+        (
+            "gemm-f16w-small-relu",
+            gemm_f32::gemm_f16w_small_relu(),
+            false,
+            true,
+            true,
+            64,
+            64,
+            32,
+        ),
+        (
+            "gemm-f16w-lowreg",
+            gemm_f32::gemm_f16w_lowreg(false, false),
+            false,
+            true,
+            false,
+            64,
+            64,
+            32,
+        ),
+        (
+            "gemm-f16w-lowreg-beta",
+            gemm_f32::gemm_f16w_lowreg(true, false),
+            true,
+            true,
+            false,
+            64,
+            64,
+            32,
+        ),
+        (
+            "gemm-f16w-lowreg-relu",
+            gemm_f32::gemm_f16w_lowreg(false, true),
+            false,
+            true,
+            true,
+            64,
+            64,
+            32,
+        ),
+    ];
+    for (label, src, beta, bias, relu, m, n, k) in cases {
+        check_f16w_gemm(gpu, label, src, beta, bias, relu, m, n, k)?;
+    }
+    Ok(())
 }
 
 fn check_subgroup_ops(gpu: &Gpu) -> Result<()> {

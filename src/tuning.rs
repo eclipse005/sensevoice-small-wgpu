@@ -234,6 +234,12 @@ pub fn no_f16() -> bool {
     env_eq1("SVS_NO_F16")
 }
 
+/// Roll back Stage 3 coalesced `vec4` GEMM (and low-register iGPU tile) to the
+/// legacy scalar-gather GEMM for same-binary A/B comparison.
+pub fn gemm_legacy() -> bool {
+    env_eq1("SVS_GEMM_LEGACY")
+}
+
 /// `SVS_USE_PT=1`: force the legacy `model.pt` loader even when a
 /// `model.safetensors` is present.
 pub fn use_pt() -> bool {

@@ -55,6 +55,90 @@ fn all_shaders() -> Vec<(&'static str, String)> {
             gemm_f32::gemm_f32_small_bias(true),
         ),
         ("gemm_f32_small_relu", gemm_f32::gemm_f32_small_relu()),
+        (
+            "gemm_f32_lowreg",
+            gemm_f32::gemm_f32_lowreg(false, false, false, false),
+        ),
+        (
+            "gemm_f32_lowreg_bias",
+            gemm_f32::gemm_f32_lowreg(false, false, true, false),
+        ),
+        (
+            "gemm_f32_lowreg_bias_beta",
+            gemm_f32::gemm_f32_lowreg(false, true, true, false),
+        ),
+        (
+            "gemm_f32_lowreg_bias_relu",
+            gemm_f32::gemm_f32_lowreg(false, false, true, true),
+        ),
+        (
+            "gemm_f32_lowreg4",
+            gemm_f32::gemm_f32_lowreg4(false, false, false, false),
+        ),
+        (
+            "gemm_f32_lowreg4_bias",
+            gemm_f32::gemm_f32_lowreg4(false, false, true, false),
+        ),
+        (
+            "gemm_f32_lowreg4_beta",
+            gemm_f32::gemm_f32_lowreg4(false, true, true, false),
+        ),
+        (
+            "gemm_f32_lowreg4_bias_relu",
+            gemm_f32::gemm_f32_lowreg4(false, false, true, true),
+        ),
+        (
+            "gemm_f32_lowreg_transb",
+            gemm_f32::gemm_f32_lowreg(true, false, false, false),
+        ),
+        (
+            "gemm_f32_legacy",
+            gemm_f32::gemm_f32_legacy(false, false, false),
+        ),
+        (
+            "gemm_f32_legacy_transb",
+            gemm_f32::gemm_f32_legacy(true, false, false),
+        ),
+        (
+            "gemm_f32_legacy_beta",
+            gemm_f32::gemm_f32_legacy(false, true, false),
+        ),
+        (
+            "gemm_f32_legacy_bias",
+            gemm_f32::gemm_f32_legacy_bias(false),
+        ),
+        (
+            "gemm_f32_legacy_bias_beta",
+            gemm_f32::gemm_f32_legacy_bias(true),
+        ),
+        (
+            "gemm_f32_legacy_bias_relu",
+            gemm_f32::gemm_f32_legacy_bias_relu(),
+        ),
+        (
+            "gemm_f32_legacy_small",
+            gemm_f32::gemm_f32_legacy_small(false, false, false),
+        ),
+        (
+            "gemm_f32_legacy_small_transb",
+            gemm_f32::gemm_f32_legacy_small(true, false, false),
+        ),
+        (
+            "gemm_f32_legacy_small_beta",
+            gemm_f32::gemm_f32_legacy_small(false, true, false),
+        ),
+        (
+            "gemm_f32_legacy_small_bias",
+            gemm_f32::gemm_f32_legacy_small_bias(false),
+        ),
+        (
+            "gemm_f32_legacy_small_bias_beta",
+            gemm_f32::gemm_f32_legacy_small_bias(true),
+        ),
+        (
+            "gemm_f32_legacy_small_relu",
+            gemm_f32::gemm_f32_legacy_small_relu(),
+        ),
     ]
 }
 
@@ -74,13 +158,50 @@ fn widen(@builtin(global_invocation_id) gid: vec3<u32>) {
 "
 }
 
+fn verify_backends(name: &str, module: &wgpu::naga::Module, info: &wgpu::naga::valid::ModuleInfo) {
+    // Offline SPIR-V 1.3 (Vulkan) + HLSL SM 6.6 (DX12) lowering so any Naga
+    // backend codegen bug on Turing+/RDNA+/Xe/DX12 is caught on headless CI.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let spv_opts = wgpu::naga::back::spv::Options {
+            lang_version: (1, 3),
+            ..Default::default()
+        };
+        wgpu::naga::back::spv::write_vec(module, info, &spv_opts, None)
+            .unwrap_or_else(|e| panic!("{name}: SPIR-V 1.3 lowering failed: {e}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut hlsl = String::new();
+        let hlsl_opts = wgpu::naga::back::hlsl::Options {
+            shader_model: wgpu::naga::back::hlsl::ShaderModel::V6_6,
+            ..Default::default()
+        };
+        let pipe_opts = wgpu::naga::back::hlsl::PipelineOptions::default();
+        let mut writer = wgpu::naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &pipe_opts);
+        writer
+            .write(module, info, None)
+            .unwrap_or_else(|e| panic!("{name}: HLSL SM 6.6 lowering failed: {e}"));
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut msl = String::new();
+        let msl_opts = wgpu::naga::back::msl::Options::default();
+        let pipe_opts = wgpu::naga::back::msl::PipelineOptions::default();
+        wgpu::naga::back::msl::write_string(module, info, &msl_opts, &pipe_opts)
+            .unwrap_or_else(|e| panic!("{name}: MSL lowering failed: {e}"));
+        let _ = msl;
+    }
+}
+
 #[test]
 fn all_shaders_parse_and_validate_offline() {
     for (name, src) in all_shaders() {
         let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
+        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+        verify_backends(name, &module, &info);
     }
 }
 
@@ -90,24 +211,37 @@ fn all_subgroup_shaders_validate_offline_without_enable_subgroups() {
         ("softmax_sg", shaders::softmax_sg()),
         ("softmax_plain_sg", shaders::softmax_plain_sg()),
         ("softmax_cached_sg", shaders::softmax_cached_sg()),
-        ("softmax_cached_plain_sg", shaders::softmax_cached_plain_sg()),
+        (
+            "softmax_cached_plain_sg",
+            shaders::softmax_cached_plain_sg(),
+        ),
         ("argmax_sg", shaders::argmax_sg()),
         ("argmax_tile_sg", shaders::argmax_tile_sg()),
         ("fbank_sg", shaders::fbank_sg()),
         ("lfr_features_sg", shaders::lfr_features_sg()),
         ("flash_attend_plain_sg8", shaders::flash_attend_plain_sg8()),
-        ("flash_attend_masked_sg8", shaders::flash_attend_masked_sg8()),
-        ("flash_attend_plain_sg16", shaders::flash_attend_plain_sg16()),
-        ("flash_attend_masked_sg16", shaders::flash_attend_masked_sg16()),
+        (
+            "flash_attend_masked_sg8",
+            shaders::flash_attend_masked_sg8(),
+        ),
+        (
+            "flash_attend_plain_sg16",
+            shaders::flash_attend_plain_sg16(),
+        ),
+        (
+            "flash_attend_masked_sg16",
+            shaders::flash_attend_masked_sg16(),
+        ),
     ] {
         assert!(
             !src.contains("enable subgroups;"),
             "{name} emits subgroup extension"
         );
         let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
-        Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+        let info = Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+        verify_backends(name, &module, &info);
         let mut layouter = Layouter::default();
         layouter.update(module.to_ctx()).unwrap();
         let bytes: u32 = module
@@ -191,6 +325,101 @@ fn f16_weight_widening_helper_is_valid_and_f32_only() {
         2,
         "f16 appears only in enable and W type"
     );
+}
+
+fn type_contains_f16(
+    module: &wgpu::naga::Module,
+    ty: wgpu::naga::Handle<wgpu::naga::Type>,
+) -> bool {
+    fn walk(
+        module: &wgpu::naga::Module,
+        ty: wgpu::naga::Handle<wgpu::naga::Type>,
+        seen: &mut std::collections::HashSet<wgpu::naga::Handle<wgpu::naga::Type>>,
+    ) -> bool {
+        if !seen.insert(ty) {
+            return false;
+        }
+        use wgpu::naga::TypeInner as T;
+        match &module.types[ty].inner {
+            T::Scalar(scalar) => scalar.kind == wgpu::naga::ScalarKind::Float && scalar.width == 2,
+            T::Vector { scalar, .. } | T::Atomic(scalar) => {
+                scalar.kind == wgpu::naga::ScalarKind::Float && scalar.width == 2
+            }
+            T::Matrix { scalar, .. } | T::CooperativeMatrix { scalar, .. } => {
+                scalar.kind == wgpu::naga::ScalarKind::Float && scalar.width == 2
+            }
+            T::Pointer { base, .. } | T::Array { base, .. } | T::BindingArray { base, .. } => {
+                walk(module, *base, seen)
+            }
+            T::Struct { members, .. } => members.iter().any(|member| walk(module, member.ty, seen)),
+            _ => false,
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    walk(module, ty, &mut seen)
+}
+
+#[test]
+fn all_f16w_gemm_shaders_validate_offline_and_f32_accum_only() {
+    use wgpu::naga::AddressSpace as A;
+    let shaders = [
+        ("bias0", gemm_f32::gemm_f16w_bias(false)),
+        ("bias1", gemm_f32::gemm_f16w_bias(true)),
+        ("bias_relu", gemm_f32::gemm_f16w_bias_relu()),
+        ("small_bias0", gemm_f32::gemm_f16w_small_bias(false)),
+        ("small_bias1", gemm_f32::gemm_f16w_small_bias(true)),
+        ("small_relu", gemm_f32::gemm_f16w_small_relu()),
+        ("lowreg0", gemm_f32::gemm_f16w_lowreg(false, false)),
+        ("lowreg1", gemm_f32::gemm_f16w_lowreg(true, false)),
+        ("lowreg_relu", gemm_f32::gemm_f16w_lowreg(false, true)),
+        ("lowreg4_0", gemm_f32::gemm_f16w_lowreg4(false, false)),
+        ("lowreg4_1", gemm_f32::gemm_f16w_lowreg4(true, false)),
+        ("lowreg4_relu", gemm_f32::gemm_f16w_lowreg4(false, true)),
+    ];
+    for (name, src) in shaders {
+        assert!(src.contains("enable f16;"), "{name}: missing f16 enable");
+        assert!(
+            !src.contains("enable subgroups;"),
+            "{name}: emits subgroup extension"
+        );
+        let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let info = Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        verify_backends(name, &module, &info);
+        let mut layouter = Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, gv)| gv.space == A::WorkGroup)
+            .map(|(_, gv)| layouter[gv.ty].size)
+            .sum();
+        assert!(
+            bytes <= 16_384,
+            "{name} uses {bytes} bytes of workgroup storage"
+        );
+        for (_, gv) in module.global_variables.iter() {
+            let has_f16 = type_contains_f16(&module, gv.ty);
+            match gv.space {
+                A::WorkGroup | A::Private => {
+                    assert!(!has_f16, "{name}: f16 in workgroup/private global");
+                }
+                A::Uniform | A::Storage { .. } => {
+                    let binding = gv
+                        .binding
+                        .expect("{name}: resource without binding")
+                        .binding;
+                    if binding == 1 {
+                        assert!(has_f16, "{name}: binding 1 must contain f16");
+                    } else {
+                        assert!(!has_f16, "{name}: f16 in resource binding {binding}");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[test]
