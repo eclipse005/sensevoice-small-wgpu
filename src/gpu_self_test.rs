@@ -41,6 +41,19 @@ struct LfrCfg {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct ArgTileCfg {
+    t_valid: u32,
+    tile_valid: u32,
+    stride: u32,
+    base_v: u32,
+    ban: u32,
+    is_first: u32,
+    p0: u32,
+    p1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct Gdims {
     n: u32,
     k: u32,
@@ -564,6 +577,187 @@ fn check_softmax(gpu: &Gpu) -> Result<()> {
     Ok(())
 }
 
+fn cpu_attention(
+    q: &[f32],
+    qkv: &[f32],
+    ids: &[u32],
+    t_valid: usize,
+    t_pad: usize,
+    scale: f32,
+    masked: bool,
+) -> Vec<f32> {
+    let mut out = vec![0f32; t_pad * HIDDEN];
+    for t in 0..t_valid {
+        for h in 0..4 {
+            let mut scores = vec![f32::NEG_INFINITY; t_valid];
+            for j in 0..t_valid {
+                if !masked || ids[j] == ids[t] {
+                    let mut dot = 0.0;
+                    for c in 0..128 {
+                        dot += (q[t * QKV + h * 128 + c] * scale)
+                            * qkv[j * QKV + HIDDEN + h * 128 + c];
+                    }
+                    scores[j] = dot;
+                }
+            }
+            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0;
+            for s in &mut scores {
+                *s = if *s > -0.5e30 { (*s - m).exp() } else { 0.0 };
+                sum += *s;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for c in 0..128 {
+                let mut acc = 0.0;
+                for j in 0..t_valid {
+                    acc += scores[j] * qkv[j * QKV + 2 * HIDDEN + h * 128 + c];
+                }
+                out[t * HIDDEN + h * 128 + c] = acc * inv;
+            }
+        }
+    }
+    out
+}
+
+fn check_flash_attend(gpu: &Gpu) -> Result<()> {
+    for &(t_valid, t_pad) in &[(70usize, 128usize), (254, 256)] {
+        let mut qkv = pattern(0xa1 + t_valid as u32, t_pad * QKV, 1.0);
+        for v in &mut qkv {
+            *v = ((*v * 64.0).round() / 64.0) * 0.25;
+        }
+        for t in t_valid..t_pad {
+            for c in 0..QKV {
+                qkv[t * QKV + c] = 123.0;
+            }
+        }
+        // Extreme values exercise the online softmax without making the
+        // small reference fixture lose all its low-order information.
+        qkv[0] = 3200.0;
+        qkv[1] = -3200.0;
+        let ids: Vec<u32> = (0..t_valid).map(|t| (t / 24) as u32).collect();
+        let qkv_buf = storage_f32(gpu, "flash-qkv", &qkv)?;
+        let ctx = gpu.storage("flash-ctx", (t_pad * HIDDEN * 4) as u64);
+        let cfg = uniform(
+            gpu,
+            bytemuck::bytes_of(&U4 {
+                a: t_valid as u32,
+                b: t_pad as u32,
+                c: 128f32.sqrt().recip().to_bits(),
+                d: 0,
+            }),
+        )?;
+        let ids_buf = storage_u32(gpu, "flash-ids", &ids)?;
+        for (name, src, entry, masked) in [
+            (
+                "flash_attend_plain",
+                shaders::flash_attend_plain(),
+                "flash_attend_plain",
+                false,
+            ),
+            (
+                "flash_attend_masked",
+                shaders::flash_attend_masked(),
+                "flash_attend_masked",
+                true,
+            ),
+        ] {
+            let mut binds = vec![
+                (0u32, Bind::Ro(&qkv_buf)),
+                (1, Bind::Rw(&ctx)),
+                (2, Bind::Uni(&cfg)),
+            ];
+            if masked {
+                binds.push((3, Bind::Ro(&ids_buf)));
+            }
+            dispatch(gpu, name, src, entry, &binds, (t_pad as u32 / 32, 4, 1))?;
+            let got = read_f32(gpu, &ctx, t_pad * HIDDEN)?;
+            let scale = 128f32.sqrt().recip();
+            let want = cpu_attention(&qkv, &qkv, &ids, t_valid, t_pad, scale, masked);
+            let name = format!("{name} t_valid={t_valid}");
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                if !g.is_finite() || (g - w).abs() > 3e-4 + 1e-3 * w.abs() {
+                    let row = i / HIDDEN;
+                    let h = (i % HIDDEN) / 128;
+                    let c = i % 128;
+                    let mut ds = Vec::new();
+                    for j in 0..t_valid.min(8) {
+                        let mut dot = 0.0;
+                        for x in 0..128 {
+                            dot += (qkv[row * QKV + h * 128 + x] * scale)
+                                * qkv[j * QKV + HIDDEN + h * 128 + x];
+                        }
+                        ds.push(dot);
+                    }
+                    let pg = read_f32(gpu, &qkv_buf, qkv.len()).unwrap();
+                    bail!("{name}[{i}] row={row} h={h} c={c}: got {g} want {w} scores={ds:?} q0={:?} k0={:?}",
+                          &pg[row * QKV + h * 128..row * QKV + h * 128 + 8],
+                          &pg[HIDDEN + h * 128..HIDDEN + h * 128 + 8]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_argmax_tile(gpu: &Gpu) -> Result<()> {
+    // Three tiles, stride equal to the tile width: the second and third
+    // dispatches chain into BestVal/Ids. A banned index ties the per-tile
+    // maximum, and the winner is the lower cross-tile index.
+    let rows = 2usize;
+    const VW: usize = 2048;
+    let mut logits = vec![0f32; rows * 3 * VW];
+    for row in 0..rows {
+        for c in 0..3 * VW {
+            logits[row * 3 * VW + c] = c as f32 * 0.001;
+        }
+        logits[row * 3 * VW + 1234] = 100.0; // banned in tile 0, maps to 4302 in tile 1
+        logits[row * 3 * VW + VW + 1234] = 100.0; // global 3282, tie winner
+        logits[row * 3 * VW + 2 * VW + 1234] = 100.0; // global 5330, tie loser
+    }
+    let logits_buf = storage_f32(gpu, "argtile-logits", &logits)?;
+    let ids = gpu.storage("argtile-ids", (rows * 4) as u64);
+    let best_val = gpu.storage("argtile-best", (rows * 4) as u64);
+    for (base, is_first) in [(0usize, 1u32), (VW, 0), (2 * VW, 0)] {
+        let cfg = uniform(
+            gpu,
+            bytemuck::bytes_of(&ArgTileCfg {
+                t_valid: rows as u32,
+                tile_valid: VW as u32,
+                stride: (3 * VW) as u32,
+                base_v: base as u32,
+                ban: 1234,
+                is_first,
+                p0: 0,
+                p1: 0,
+            }),
+        )?;
+        let (src, entry) = if gpu.caps.has_subgroup {
+            (shaders::argmax_tile_sg(), "argmax_tile_sg")
+        } else {
+            (shaders::argmax_tile(), "argmax_tile")
+        };
+        dispatch(
+            gpu,
+            "argmax_tile",
+            src,
+            entry,
+            &[
+                (0, Bind::Ro(&logits_buf)),
+                (1, Bind::Uni(&cfg)),
+                (2, Bind::Rw(&ids)),
+                (3, Bind::Rw(&best_val)),
+            ],
+            (rows as u32, 1, 1),
+        )?;
+    }
+    let got = read_u32(gpu, &ids, rows)?;
+    let want = vec![3282u32; rows];
+    if got != want {
+        bail!("argmax_tile chained probe: got {got:?} want {want:?}");
+    }
+    Ok(())
+}
+
 fn check_merge_heads(gpu: &Gpu) -> Result<()> {
     let t_pad = 8usize;
     let t_valid = 5usize;
@@ -766,8 +960,16 @@ fn check_frontend(gpu: &Gpu) -> Result<()> {
     dispatch(
         gpu,
         "fbank",
-        shaders::fbank(),
-        "fbank",
+        if gpu.caps.has_subgroup {
+            shaders::fbank_sg()
+        } else {
+            shaders::fbank()
+        },
+        if gpu.caps.has_subgroup {
+            "fbank_sg"
+        } else {
+            "fbank"
+        },
         &[
             (0, Bind::Ro(&wave_buf)),
             (1, Bind::Ro(&win_buf)),
@@ -802,8 +1004,16 @@ fn check_frontend(gpu: &Gpu) -> Result<()> {
     dispatch(
         gpu,
         "lfr_features",
-        shaders::lfr_features(),
-        "lfr_features",
+        if gpu.caps.has_subgroup {
+            shaders::lfr_features_sg()
+        } else {
+            shaders::lfr_features()
+        },
+        if gpu.caps.has_subgroup {
+            "lfr_features_sg"
+        } else {
+            "lfr_features"
+        },
         &[
             (0, Bind::Ro(&fbank_out)),
             (1, Bind::Ro(&embed_buf)),
@@ -1269,10 +1479,170 @@ fn widen(@builtin(global_invocation_id) gid: vec3<u32>) {
     assert_close("f16 widening", &got, &want, 1e-4, 1.0e-3)
 }
 
+fn check_subgroup_ops(gpu: &Gpu) -> Result<()> {
+    if !gpu.caps.has_subgroup {
+        eprintln!("gpu_check: subgroup unavailable, skipping subgroup op checks");
+        return Ok(());
+    }
+    let pad = 256usize;
+    let valid = pad;
+    let rows = 4 * pad;
+    let base = pattern(0x51, rows * pad, 2.0);
+    let mut scores = base.clone();
+    for i in 0..rows {
+        scores[i * pad + (i * 37) % pad] = 78_505.48;
+        scores[i * pad + (i * 91) % pad] = -78_505.48;
+    }
+    let ids: Vec<u32> = (0..pad).map(|i| (i / 64) as u32).collect();
+    for (name, source, entry, masked) in [
+        ("softmax_sg", shaders::softmax_sg(), "softmax_sg", true),
+        (
+            "softmax_cached_sg",
+            shaders::softmax_cached_sg(),
+            "softmax_cached_sg",
+            true,
+        ),
+        (
+            "softmax_plain_sg",
+            shaders::softmax_plain_sg(),
+            "softmax_plain_sg",
+            false,
+        ),
+        (
+            "softmax_cached_plain_sg",
+            shaders::softmax_cached_plain_sg(),
+            "softmax_cached_plain_sg",
+            false,
+        ),
+    ] {
+        let score_buf = storage_f32(gpu, "sg-soft-src", &scores)?;
+        let cfg = uniform(
+            gpu,
+            bytemuck::bytes_of(&U4 {
+                a: valid as u32,
+                b: pad as u32,
+                c: 0,
+                d: 0,
+            }),
+        )?;
+        let ids_buf = storage_u32(gpu, "sg-soft-ids", &ids)?;
+        let mut binds = vec![(0u32, Bind::Rw(&score_buf)), (1, Bind::Uni(&cfg))];
+        if masked {
+            binds.push((2, Bind::Ro(&ids_buf)));
+        }
+        dispatch(gpu, name, source, entry, &binds, (rows as u32, 1, 1))?;
+        let got = read_f32(gpu, &score_buf, rows * pad)?;
+        let want = cpu_softmax(&scores, &ids, pad, valid, !masked);
+        assert_close(name, &got, &want, 2e-5, 1e-4)?;
+    }
+    // argmax_sg uses the same tie-breaking as argmax_tile_sg: equal maxima
+    // resolve to the lower vocabulary index.
+    let t = 8usize;
+    let n = 64usize;
+    let mut logits = pattern(0x82, t * n, 3.0);
+    for row in 0..t {
+        logits[row * n + 11] = 5.0;
+        logits[row * n + 12] = 5.0;
+    }
+    let logits_buf = storage_f32(gpu, "sg-arg-logits", &logits)?;
+    let ids = gpu.storage("sg-arg-ids", (t * 4) as u64);
+    let cfg = uniform(
+        gpu,
+        bytemuck::bytes_of(&U4 {
+            a: t as u32,
+            b: n as u32,
+            c: n as u32,
+            d: u32::MAX,
+        }),
+    )?;
+    dispatch(
+        gpu,
+        "argmax_sg",
+        shaders::argmax_sg(),
+        "argmax_sg",
+        &[
+            (0, Bind::Ro(&logits_buf)),
+            (1, Bind::Uni(&cfg)),
+            (2, Bind::Rw(&ids)),
+        ],
+        (t as u32, 1, 1),
+    )?;
+    let got = read_u32(gpu, &ids, t)?;
+    if got != vec![11u32; t] {
+        bail!("argmax_sg: got {got:?}");
+    }
+    // FlashAttention subgroup variants (sg8 for min_size >= 8, sg16 for >= 16).
+    let (t_valid, t_pad) = (70usize, 128usize);
+    let mut qkv = pattern(0xa1 + t_valid as u32, t_pad * QKV, 1.0);
+    for v in &mut qkv {
+        *v = ((*v * 64.0).round() / 64.0) * 0.25;
+    }
+    qkv[0] = 3200.0;
+    qkv[1] = -3200.0;
+    let fids: Vec<u32> = (0..t_valid).map(|i| (i / 24) as u32).collect();
+    let qkv_buf = storage_f32(gpu, "sg-flash-qkv", &qkv)?;
+    let ctx = gpu.storage("sg-flash-ctx", (t_pad * HIDDEN * 4) as u64);
+    let fcfg = uniform(
+        gpu,
+        bytemuck::bytes_of(&U4 {
+            a: t_valid as u32,
+            b: t_pad as u32,
+            c: 128f32.sqrt().recip().to_bits(),
+            d: 0,
+        }),
+    )?;
+    let fids_buf = storage_u32(gpu, "sg-flash-ids", &fids)?;
+    let mut variants: Vec<(&str, String, &str, bool)> = Vec::new();
+    if gpu.caps.subgroup_min_size >= 8 {
+        variants.push((
+            "flash_attend_plain_sg8",
+            shaders::flash_attend_plain_sg8(),
+            "flash_attend_plain_sg8",
+            false,
+        ));
+        variants.push((
+            "flash_attend_masked_sg8",
+            shaders::flash_attend_masked_sg8(),
+            "flash_attend_masked_sg8",
+            true,
+        ));
+    }
+    if gpu.caps.subgroup_min_size >= 16 {
+        variants.push((
+            "flash_attend_plain_sg16",
+            shaders::flash_attend_plain_sg16(),
+            "flash_attend_plain_sg16",
+            false,
+        ));
+        variants.push((
+            "flash_attend_masked_sg16",
+            shaders::flash_attend_masked_sg16(),
+            "flash_attend_masked_sg16",
+            true,
+        ));
+    }
+    let scale = 128f32.sqrt().recip();
+    for (name, src, entry, masked) in variants {
+        let mut binds = vec![
+            (0u32, Bind::Ro(&qkv_buf)),
+            (1, Bind::Rw(&ctx)),
+            (2, Bind::Uni(&fcfg)),
+        ];
+        if masked {
+            binds.push((3, Bind::Ro(&fids_buf)));
+        }
+        dispatch(gpu, name, src, entry, &binds, (t_pad as u32 / 32, 4, 1))?;
+        let got = read_f32(gpu, &ctx, t_pad * HIDDEN)?;
+        let want = cpu_attention(&qkv, &qkv, &fids, t_valid, t_pad, scale, masked);
+        assert_close(name, &got, &want, 3e-4, 1e-3)?;
+    }
+    Ok(())
+}
+
 /// Run every deterministic GPU operator check.
 pub fn run_all(gpu: &Gpu) -> Result<()> {
     type Check = (&'static str, fn(&Gpu) -> Result<()>);
-    let checks: [Check; 13] = [
+    let checks: [Check; 16] = [
         ("layernorm", check_layernorm),
         ("split_qkv", check_split_qkv),
         ("fsmn", check_fsmn),
@@ -1280,6 +1650,9 @@ pub fn run_all(gpu: &Gpu) -> Result<()> {
         ("merge_heads", check_merge_heads),
         ("add/relu", check_add_relu),
         ("argmax", check_argmax),
+        ("flash_attend", check_flash_attend),
+        ("argmax_tile", check_argmax_tile),
+        ("subgroup ops", check_subgroup_ops),
         ("fbank/lfr_features", check_frontend),
         ("gemm_f32", check_gemms),
         ("f16 widening", check_f16_widen),

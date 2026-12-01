@@ -219,6 +219,16 @@ pub fn no_subgroup() -> bool {
     env_eq1("SVS_NO_SUBGROUP")
 }
 
+/// `SVS_NO_FLASH=1`: roll back to the split + QK + softmax + PV path.
+pub fn no_flash() -> bool {
+    env_eq1("SVS_NO_FLASH")
+}
+
+/// `SVS_NO_CTC_TILE=1`: restore the monolithic `[pad, CTC_PAD]` logits and argmax.
+pub fn no_ctc_tile() -> bool {
+    env_eq1("SVS_NO_CTC_TILE")
+}
+
 /// `SVS_NO_F16=1`: do not request `Features::SHADER_F16`.
 pub fn no_f16() -> bool {
     env_eq1("SVS_NO_F16")

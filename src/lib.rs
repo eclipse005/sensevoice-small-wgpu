@@ -297,14 +297,20 @@ impl Model {
                 // segment's GEMM grids are one or two m blocks, so each cut
                 // pays ~20 ms of underutilised launch) for an O(T^2) sweep
                 // over the masked-out attention pairs (~50 ns each, measured).
-                // Many short VAD cuts win big; a handful of 15 s segments lose.
-                let waste: u64 = (total_rows * total_rows) as u64
-                    - layout
-                        .iter()
-                        .map(|l| ((l.2 + 4) * (l.2 + 4)) as u64)
-                        .sum::<u64>();
-                let worth_it = (layout.len() as u64) * 20_000_000 > 50 * waste;
-                if layout.len() < 2 || !worth_it {
+                // Flash attention removes the quadratic score buffer and skips
+                // cross-segment tiles, so a long concatenation is still cheap
+                // as long as it fits the engine's frame budget.
+                let worth_it = if gpu.uses_flash() {
+                    layout.len() >= 2 && total_rows <= gpu.max_frames().min(4096)
+                } else {
+                    let waste: u64 = (total_rows * total_rows) as u64
+                        - layout
+                            .iter()
+                            .map(|l| ((l.2 + 4) * (l.2 + 4)) as u64)
+                            .sum::<u64>();
+                    (layout.len() as u64) * 20_000_000 > 50 * waste
+                };
+                if !worth_it {
                     // Prefer the per-segment loop: one usable segment, or the
                     // attention's quadratic term costs more than the launches.
                 } else {

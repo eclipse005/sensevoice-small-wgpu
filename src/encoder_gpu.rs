@@ -20,6 +20,10 @@ use crate::shaders;
 use crate::tuning;
 use crate::weights::{Weights, CTC_PAD, CTC_ROWS, FFN, HIDDEN, QKV};
 
+/// Width of one GPU CTC logits tile. `25088 = 12 * 2048 + 512`, and both tile
+/// widths are exact GEMM/Storage-buffer alignment multiples.
+pub const CTC_TILE_V: usize = 2048;
+
 // The GEMM tile edge drives every GEMM dispatch, so it must track the shader's
 // own BM/BN rather than being pinned to a literal.
 const TILE: u32 = GEMM_BM;
@@ -119,6 +123,28 @@ struct ArgCfg {
     ban: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashCfg {
+    t_valid: u32,
+    t_pad: u32,
+    scale: f32,
+    _p0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ArgTileCfg {
+    t_valid: u32,
+    tile_valid: u32,
+    stride: u32,
+    base_v: u32,
+    ban: u32,
+    is_first: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
 #[derive(Clone, Copy)]
 enum Hid {
     In,
@@ -157,6 +183,8 @@ enum Pid {
     Split,
     Soft,
     SoftPlain,
+    FlashPlain,
+    Flash,
     /// [`Soft`] with the row staged in shared memory (pad <= 4096).
     SoftCached,
     SoftCachePlain,
@@ -164,6 +192,7 @@ enum Pid {
     Add,
     Relu,
     Arg,
+    ArgTile,
 }
 
 struct Op {
@@ -195,12 +224,15 @@ fn pid_name(p: Pid) -> &'static str {
         Pid::Split => "split",
         Pid::Soft => "soft",
         Pid::SoftPlain => "soft_plain",
+        Pid::FlashPlain => "flash_plain",
+        Pid::Flash => "flash",
         Pid::SoftCached => "soft_cache",
         Pid::SoftCachePlain => "soft_cache_plain",
         Pid::Merge => "merge",
         Pid::Add => "add",
         Pid::Relu => "relu",
         Pid::Arg => "arg",
+        Pid::ArgTile => "arg_tile",
     }
 }
 
@@ -241,6 +273,8 @@ struct Part {
 enum Res<'a> {
     Whole(&'a wgpu::Buffer),
     Part(&'a Part),
+    /// A byte window into a slab tensor (one CTC vocab tile).
+    PartWindow(&'a Part, u64, u64),
     /// A byte-offset window into a standalone buffer (the K/V slabs of `qkv`
     /// when the split fusion is on).
     Window(&'a wgpu::Buffer, u64),
@@ -337,6 +371,7 @@ struct Acts {
     ctx: wgpu::Buffer,
     fsmn: wgpu::Buffer,
     logits: wgpu::Buffer,
+    ctc_best_val: wgpu::Buffer,
     ids: wgpu::Buffer,
     // GPU frontend scratch: raw samples, one log-mel row per fbank frame, and
     // the per-LFR-row CMVN sums (the `feat_sum` diagnostic).
@@ -376,7 +411,11 @@ struct Plan {
     merge: usize,
     relu: usize,
     ctc: usize,
+    ctc_tiles: Vec<(usize, usize, usize)>,
     arg: usize,
+    arg_tile: usize,
+    flash: usize,
+    flash_plain: usize,
     bgs: Vec<wgpu::BindGroup>,
 }
 
@@ -401,10 +440,13 @@ struct Pipes {
     soft_plain: wgpu::ComputePipeline,
     soft_cached: wgpu::ComputePipeline,
     soft_cached_plain: wgpu::ComputePipeline,
+    flash_plain: wgpu::ComputePipeline,
+    flash: wgpu::ComputePipeline,
     merge: wgpu::ComputePipeline,
     add: wgpu::ComputePipeline,
     relu: wgpu::ComputePipeline,
     arg: wgpu::ComputePipeline,
+    arg_tile: wgpu::ComputePipeline,
     fbank: wgpu::ComputePipeline,
     lfr: wgpu::ComputePipeline,
     ln_l: wgpu::BindGroupLayout,
@@ -413,10 +455,13 @@ struct Pipes {
     fsmn_l: wgpu::BindGroupLayout,
     split_l: wgpu::BindGroupLayout,
     soft_l: wgpu::BindGroupLayout,
+    flash_plain_l: wgpu::BindGroupLayout,
+    flash_l: wgpu::BindGroupLayout,
     merge_l: wgpu::BindGroupLayout,
     add_l: wgpu::BindGroupLayout,
     relu_l: wgpu::BindGroupLayout,
     arg_l: wgpu::BindGroupLayout,
+    arg_tile_l: wgpu::BindGroupLayout,
     fbank_l: wgpu::BindGroupLayout,
     lfr_l: wgpu::BindGroupLayout,
 }
@@ -447,6 +492,17 @@ pub struct GpuEngine {
     acts: Option<Acts>,
     plan: Option<Plan>,
     max_t: usize,
+    use_flash: bool,
+    use_ctc_tile: bool,
+}
+
+/// Stage-2 buffer policy. Every rollback switch must produce exactly the same
+/// allocation set as Stage 1 when it is disabled.
+fn stage2_policy() -> (bool, bool) {
+    (
+        !tuning::no_flash() && tuning::fuse_split() && tuning::fuse_merge(),
+        !tuning::no_ctc_tile(),
+    )
 }
 
 /// Temporary (`SVS_MEM_TRACE=1`) working-set probe for the load path.
@@ -511,7 +567,12 @@ impl GpuEngine {
         cache_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
         let slot = (gpu.limits.min_uniform_buffer_offset_alignment as u64).max(256);
-        let max_t = max_frames(gpu.limits.max_storage_buffer_binding_size);
+        let (use_flash, use_ctc_tile) = stage2_policy();
+        let max_t = max_frames(
+            gpu.limits.max_storage_buffer_binding_size,
+            use_flash,
+            use_ctc_tile,
+        );
         if max_t < TILE as usize {
             bail!("这张 GPU 的 storage 上限放不下一帧对齐后的注意力矩阵");
         }
@@ -589,6 +650,8 @@ impl GpuEngine {
             acts: None,
             plan: None,
             max_t,
+            use_flash,
+            use_ctc_tile,
         };
         // Pre-allocate for a typical clip instead of the 512-frame minimum: the
         // first utterance's `ensure` would otherwise reallocate (frame buffers,
@@ -608,7 +671,12 @@ impl GpuEngine {
         front: &Frontend,
     ) -> Result<(Self, Vec<f32>)> {
         let slot = (gpu.limits.min_uniform_buffer_offset_alignment as u64).max(256);
-        let max_t = max_frames(gpu.limits.max_storage_buffer_binding_size);
+        let (use_flash, use_ctc_tile) = stage2_policy();
+        let max_t = max_frames(
+            gpu.limits.max_storage_buffer_binding_size,
+            use_flash,
+            use_ctc_tile,
+        );
         if max_t < TILE as usize {
             bail!("这张 GPU 的 storage 上限放不下一帧对齐后的注意力矩阵");
         }
@@ -717,6 +785,8 @@ impl GpuEngine {
             acts: None,
             plan: None,
             max_t,
+            use_flash,
+            use_ctc_tile,
         };
         engine.alloc_for(512.min(max_t))?;
         Ok((engine, embed))
@@ -795,7 +865,7 @@ impl GpuEngine {
             });
             pass.set_pipeline(&self.pipes.fbank);
             pass.set_bind_group(0, fbank_bg, &[]);
-            pass.dispatch_workgroups(n_fbank as u32, 1, 1);
+            pass.dispatch_workgroups(n_fbank.min(32768) as u32, n_fbank.div_ceil(32768) as u32, 1);
             pass.set_pipeline(&self.pipes.lfr);
             pass.set_bind_group(0, lfr_bg, &[]);
             pass.dispatch_workgroups(t as u32, 1, 1);
@@ -895,8 +965,25 @@ impl GpuEngine {
         // driver executes batch k while the CPU records batch k+1, which hides
         // the record cost (~8 ms over 774 dispatches) behind the GPU instead
         // of adding it in front.
-        let chunk =
-            tuning::gpu_chunk().unwrap_or_else(|| (1_400_000 / t.max(1)).clamp(16, 2048).min(160));
+        let t_sq = (t as u64).max(1).saturating_mul(t as u64);
+        let chunk = tuning::gpu_chunk().unwrap_or_else(|| match self.gpu.caps.device_type {
+            wgpu::DeviceType::DiscreteGpu => {
+                let lin = (1_400_000 / t.max(1)).clamp(16, 2048).min(160);
+                let quad = (1_200_000_000u64 / t_sq).clamp(8, 160) as usize;
+                lin.min(quad)
+            }
+            wgpu::DeviceType::IntegratedGpu => {
+                let lin = (350_000 / t.max(1)).clamp(8, 64);
+                let quad = (250_000_000u64 / t_sq).clamp(4, 64) as usize;
+                lin.min(quad)
+            }
+            _ => {
+                let lin = (150_000 / t.max(1)).clamp(4, 32);
+                let quad = (100_000_000u64 / t_sq).clamp(2, 32) as usize;
+                lin.min(quad)
+            }
+        });
+        let drain_chunks = t > 4096;
         // Per-dispatch timing is a diagnostic build path: it needs one compute
         // pass per dispatch, so it only runs under `SVS_GPU_PROF=1`.
         let prof = tuning::gpu_prof()
@@ -952,6 +1039,12 @@ impl GpuEngine {
                 }
             }
             self.gpu.queue.submit([enc.finish()]);
+            if drain_chunks {
+                self.gpu
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .context("poll long chunk")?;
+            }
             i = end;
         }
         // The readback copies ride their own small submission right after the
@@ -1042,6 +1135,17 @@ fn scan_f32(name: &str, bytes: &[u8]) {
 }
 
 impl GpuEngine {
+    /// Largest aligned frame count this engine can hold under the current
+    /// rollback switches and this adapter's storage-binding limit.
+    pub fn max_frames(&self) -> usize {
+        self.max_t
+    }
+
+    /// Whether the single-pass tiled FlashAttention graph is active.
+    pub fn uses_flash(&self) -> bool {
+        self.use_flash
+    }
+
     /// Allocate the frame buffers for a clip of `t` frames ahead of time.
     /// Called by `Model::reserve_samples` before the RTFx clock starts, so the
     /// first utterance neither pays a reallocation nor leaves the engine sized
@@ -1335,7 +1439,8 @@ impl GpuEngine {
         let a = self.acts.as_ref().unwrap();
         let hid4 = (pad * HIDDEN * 4) as u64;
         let norm4 = (pad * 560 * 4) as u64;
-        let logits4 = ((t * VOCAB * 4) as u64).min((pad * CTC_PAD * 4) as u64);
+        let logits_w = if self.use_ctc_tile { CTC_TILE_V } else { VOCAB };
+        let logits4 = ((t * logits_w * 4) as u64).min((pad * CTC_PAD * 4) as u64);
         let ids4 = (t * 4) as u64;
         let parts: Vec<(&wgpu::Buffer, u64)> = vec![
             (&a.in560, 64),
@@ -1369,7 +1474,7 @@ impl GpuEngine {
         let mut max_i = 0usize;
         let mut nnan = 0u32;
         let mut v0 = 0f32;
-        for c in 0..VOCAB.min(row.len() / 4) {
+        for c in 0..logits_w.min(row.len() / 4) {
             let v =
                 f32::from_le_bytes([row[c * 4], row[c * 4 + 1], row[c * 4 + 2], row[c * 4 + 3]]);
             if c == 0 {
@@ -1472,108 +1577,125 @@ impl GpuEngine {
                         y: pad_u,
                         z: 1,
                     });
-                    let split_slot = push(bytemuck::bytes_of(&SplitCfg {
-                        t_pad: pad_u,
-                        t_valid: valid_u,
-                        scale,
-                        p: if tuning::fuse_split() { 1 } else { 0 },
-                    }))?;
-                    ops.push(Op {
-                        pipe: Pid::Split,
-                        bg: plan.split,
-                        slot: split_slot,
-                        x: 1,
-                        y: 4,
-                        z: pad_u,
-                    });
-                    let bsa = pad_u * 128;
-                    let bsc_scores = pad_u * pad_u;
-                    push_gemm(
-                        &mut push,
-                        &mut ops,
-                        Pid::Gemm,
-                        plan.qk,
-                        pad_u,
-                        pad_u,
-                        128,
-                        pad_u,
-                        bsa,
-                        if tuning::fuse_split() { 128 } else { bsa },
-                        bsc_scores,
-                        128,
-                        if tuning::fuse_split() {
-                            QKV as u32
-                        } else {
-                            128
-                        },
-                        4,
-                    )?;
-                    let soft_slot = push(bytemuck::bytes_of(&SoftCfg {
-                        t_valid: valid_u,
-                        t_pad: pad_u,
-                        _p0: 0,
-                        _p1: 0,
-                    }))?;
-                    // The direct kernel re-reads the row three times; up to
-                    // 4096 wide it fits in shared memory and costs one read.
-                    let cached_soft = pad_u <= shaders::SOFT_CACHE_MAX
-                        && self.gpu.caps.max_workgroup_storage >= shaders::SOFT_CACHE_SMEM;
-                    let soft_pipe = match (cached_soft, plain) {
-                        (true, true) => Pid::SoftCachePlain,
-                        (true, false) => Pid::SoftCached,
-                        (false, true) => Pid::SoftPlain,
-                        (false, false) => Pid::Soft,
-                    };
-                    ops.push(Op {
-                        pipe: soft_pipe,
-                        bg: plan.soft,
-                        slot: soft_slot,
-                        x: 4 * pad_u,
-                        y: 1,
-                        z: 1,
-                    });
-                    // Fused: C is `ctx` (row stride HIDDEN, head offset 128);
-                    // split: C is the per-head `av` buffer.
-                    let (av_ldc, av_bsc) = if tuning::fuse_merge() {
-                        (HIDDEN as u32, 128)
-                    } else {
-                        (128, pad_u * 128)
-                    };
-                    push_gemm(
-                        &mut push,
-                        &mut ops,
-                        Pid::GemmNt,
-                        plan.av,
-                        pad_u,
-                        128,
-                        pad_u,
-                        av_ldc,
-                        bsc_scores,
-                        if tuning::fuse_split() { 128 } else { bsa },
-                        av_bsc,
-                        pad_u,
-                        if tuning::fuse_split() {
-                            QKV as u32
-                        } else {
-                            128
-                        },
-                        4,
-                    )?;
-                    if !tuning::fuse_merge() {
-                        let merge_slot = push(bytemuck::bytes_of(&MergeCfg {
-                            t_pad: pad_u,
+                    if self.use_flash {
+                        let flash_slot = push(bytemuck::bytes_of(&FlashCfg {
                             t_valid: valid_u,
+                            t_pad: pad_u,
+                            scale,
                             _p0: 0,
-                            _p1: 0,
                         }))?;
                         ops.push(Op {
-                            pipe: Pid::Merge,
-                            bg: plan.merge,
-                            slot: merge_slot,
+                            pipe: if plain { Pid::FlashPlain } else { Pid::Flash },
+                            bg: if plain { plan.flash_plain } else { plan.flash },
+                            slot: flash_slot,
+                            x: pad_u / 32,
+                            y: 4,
+                            z: 1,
+                        });
+                    } else {
+                        let split_slot = push(bytemuck::bytes_of(&SplitCfg {
+                            t_pad: pad_u,
+                            t_valid: valid_u,
+                            scale,
+                            p: if tuning::fuse_split() { 1 } else { 0 },
+                        }))?;
+                        ops.push(Op {
+                            pipe: Pid::Split,
+                            bg: plan.split,
+                            slot: split_slot,
                             x: 1,
                             y: 4,
                             z: pad_u,
                         });
+                        let bsa = pad_u * 128;
+                        let bsc_scores = pad_u * pad_u;
+                        push_gemm(
+                            &mut push,
+                            &mut ops,
+                            Pid::Gemm,
+                            plan.qk,
+                            pad_u,
+                            pad_u,
+                            128,
+                            pad_u,
+                            bsa,
+                            if tuning::fuse_split() { 128 } else { bsa },
+                            bsc_scores,
+                            128,
+                            if tuning::fuse_split() {
+                                QKV as u32
+                            } else {
+                                128
+                            },
+                            4,
+                        )?;
+                        let soft_slot = push(bytemuck::bytes_of(&SoftCfg {
+                            t_valid: valid_u,
+                            t_pad: pad_u,
+                            _p0: 0,
+                            _p1: 0,
+                        }))?;
+                        // The direct kernel re-reads the row three times; up to
+                        // 4096 wide it fits in shared memory and costs one read.
+                        let cached_soft = pad_u <= shaders::SOFT_CACHE_MAX
+                            && self.gpu.caps.max_workgroup_storage >= shaders::SOFT_CACHE_SMEM;
+                        let soft_pipe = match (cached_soft, plain) {
+                            (true, true) => Pid::SoftCachePlain,
+                            (true, false) => Pid::SoftCached,
+                            (false, true) => Pid::SoftPlain,
+                            (false, false) => Pid::Soft,
+                        };
+                        ops.push(Op {
+                            pipe: soft_pipe,
+                            bg: plan.soft,
+                            slot: soft_slot,
+                            x: 4 * pad_u,
+                            y: 1,
+                            z: 1,
+                        });
+                        // Fused: C is `ctx` (row stride HIDDEN, head offset 128);
+                        // split: C is the per-head `av` buffer.
+                        let (av_ldc, av_bsc) = if tuning::fuse_merge() {
+                            (HIDDEN as u32, 128)
+                        } else {
+                            (128, pad_u * 128)
+                        };
+                        push_gemm(
+                            &mut push,
+                            &mut ops,
+                            Pid::GemmNt,
+                            plan.av,
+                            pad_u,
+                            128,
+                            pad_u,
+                            av_ldc,
+                            bsc_scores,
+                            if tuning::fuse_split() { 128 } else { bsa },
+                            av_bsc,
+                            pad_u,
+                            if tuning::fuse_split() {
+                                QKV as u32
+                            } else {
+                                128
+                            },
+                            4,
+                        )?;
+                        if !tuning::fuse_merge() {
+                            let merge_slot = push(bytemuck::bytes_of(&MergeCfg {
+                                t_pad: pad_u,
+                                t_valid: valid_u,
+                                _p0: 0,
+                                _p1: 0,
+                            }))?;
+                            ops.push(Op {
+                                pipe: Pid::Merge,
+                                bg: plan.merge,
+                                slot: merge_slot,
+                                x: 1,
+                                y: 4,
+                                z: pad_u,
+                            });
+                        }
                     }
                     let n_elem = pad_u * HIDDEN as u32;
                     if !fuse_add {
@@ -1679,40 +1801,84 @@ impl GpuEngine {
                 }
             }
         }
-        push_gemm(
-            &mut push,
-            &mut ops,
-            Pid::GemmB,
-            plan.ctc,
-            pad_u,
-            CTC_PAD as u32,
-            HIDDEN as u32,
-            CTC_PAD as u32,
-            0,
-            0,
-            0,
-            HIDDEN as u32,
-            HIDDEN as u32,
-            1,
-        )?;
-        let ban_id = match ban {
-            Some(id) => id as u32,
-            None => u32::MAX,
-        };
-        let arg_slot = push(bytemuck::bytes_of(&ArgCfg {
-            t_valid: valid_u,
-            n_vocab: VOCAB as u32,
-            stride: CTC_PAD as u32,
-            ban: ban_id,
-        }))?;
-        ops.push(Op {
-            pipe: Pid::Arg,
-            bg: plan.arg,
-            slot: arg_slot,
-            x: valid_u,
-            y: 1,
-            z: 1,
-        });
+        if self.use_ctc_tile {
+            for (idx, &(v0, vw, bg)) in plan.ctc_tiles.iter().enumerate() {
+                push_gemm(
+                    &mut push,
+                    &mut ops,
+                    Pid::GemmB,
+                    bg,
+                    pad_u,
+                    vw as u32,
+                    HIDDEN as u32,
+                    vw as u32,
+                    0,
+                    0,
+                    0,
+                    HIDDEN as u32,
+                    HIDDEN as u32,
+                    1,
+                )?;
+                let tile_valid = VOCAB.saturating_sub(v0).min(vw) as u32;
+                let ban_id = match ban {
+                    Some(id) => id as u32,
+                    None => u32::MAX,
+                };
+                let arg_slot = push(bytemuck::bytes_of(&ArgTileCfg {
+                    t_valid: valid_u,
+                    tile_valid,
+                    stride: vw as u32,
+                    base_v: v0 as u32,
+                    ban: ban_id,
+                    is_first: if idx == 0 { 1 } else { 0 },
+                    _p0: 0,
+                    _p1: 0,
+                }))?;
+                ops.push(Op {
+                    pipe: Pid::ArgTile,
+                    bg: plan.arg_tile,
+                    slot: arg_slot,
+                    x: valid_u,
+                    y: 1,
+                    z: 1,
+                });
+            }
+        } else {
+            push_gemm(
+                &mut push,
+                &mut ops,
+                Pid::GemmB,
+                plan.ctc,
+                pad_u,
+                CTC_PAD as u32,
+                HIDDEN as u32,
+                CTC_PAD as u32,
+                0,
+                0,
+                0,
+                HIDDEN as u32,
+                HIDDEN as u32,
+                1,
+            )?;
+            let ban_id = match ban {
+                Some(id) => id as u32,
+                None => u32::MAX,
+            };
+            let arg_slot = push(bytemuck::bytes_of(&ArgCfg {
+                t_valid: valid_u,
+                n_vocab: VOCAB as u32,
+                stride: CTC_PAD as u32,
+                ban: ban_id,
+            }))?;
+            ops.push(Op {
+                pipe: Pid::Arg,
+                bg: plan.arg,
+                slot: arg_slot,
+                x: valid_u,
+                y: 1,
+                z: 1,
+            });
+        }
 
         drop(push);
         let nbytes = n as usize * slot;
@@ -1819,13 +1985,23 @@ fn push_gemm(
     Ok(())
 }
 
-fn max_frames(binding: u64) -> usize {
+fn max_frames(binding: u64, use_flash: bool, use_ctc_tile: bool) -> usize {
     let mut tp = 0usize;
     let mut next = TILE as usize;
-    while next <= 8192 {
-        let scores = 4u64 * next as u64 * next as u64 * 4;
-        let ctc = next as u64 * CTC_PAD as u64 * 4;
-        if scores > binding || ctc > binding {
+    // The largest dispatch dimension is 65535; stay on a 128 multiple.
+    while next <= 65408 {
+        if !use_flash && 4u64 * next as u64 * next as u64 * 4 > binding {
+            break;
+        }
+        if !use_ctc_tile && next as u64 * CTC_PAD as u64 * 4 > binding {
+            break;
+        }
+        let needs = [
+            next as u64 * FFN as u64 * 4,
+            next as u64 * CTC_TILE_V as u64 * 4,
+            (next as u64 * 960 + 960) * 4,
+        ];
+        if needs.iter().any(|n| *n > binding) {
             break;
         }
         tp = next;
@@ -1836,8 +2012,12 @@ fn max_frames(binding: u64) -> usize {
 
 impl Acts {
     fn new(gpu: &Gpu, alloc: usize) -> Result<Self> {
+        let (use_flash, use_ctc_tile) = stage2_policy();
+        let fuse_split = tuning::fuse_split();
+        let fuse_merge = tuning::fuse_merge();
         let f32b =
             |rows: usize, cols: usize, label: &str| gpu.storage(label, (rows * cols * 4) as u64);
+        let unused = |label: &str| gpu.storage(label, 256);
         Ok(Self {
             alloc,
             in560: f32b(alloc, 560, "in"),
@@ -1846,14 +2026,47 @@ impl Acts {
             norm: f32b(alloc, 560, "norm"),
             qkv: f32b(alloc, QKV, "qkv"),
             ffn: f32b(alloc, FFN, "ffn"),
-            q: f32b(4 * alloc, 128, "q"),
-            k: f32b(4 * alloc, 128, "k"),
-            v: f32b(4 * alloc, 128, "v"),
-            scores: f32b(4 * alloc, alloc, "scores"),
-            av: f32b(4 * alloc, 128, "av"),
+            q: if use_flash {
+                unused("q")
+            } else {
+                f32b(4 * alloc, 128, "q")
+            },
+            k: if fuse_split || use_flash {
+                unused("k")
+            } else {
+                f32b(4 * alloc, 128, "k")
+            },
+            v: if fuse_split || use_flash {
+                unused("v")
+            } else {
+                f32b(4 * alloc, 128, "v")
+            },
+            scores: if use_flash {
+                unused("scores")
+            } else {
+                f32b(4 * alloc, alloc, "scores")
+            },
+            av: if fuse_merge || use_flash {
+                unused("av")
+            } else {
+                f32b(4 * alloc, 128, "av")
+            },
             ctx: f32b(alloc, HIDDEN, "ctx"),
-            fsmn: f32b(alloc, HIDDEN, "fsmn"),
-            logits: f32b(alloc, CTC_PAD, "logits"),
+            fsmn: if tuning::fuse_add() {
+                unused("fsmn")
+            } else {
+                f32b(alloc, HIDDEN, "fsmn")
+            },
+            logits: if use_ctc_tile {
+                f32b(alloc, CTC_TILE_V, "logits")
+            } else {
+                f32b(alloc, CTC_PAD, "logits")
+            },
+            ctc_best_val: if use_ctc_tile {
+                gpu.storage("ctc_best_val", (alloc * 4) as u64)
+            } else {
+                unused("ctc_best_val")
+            },
             ids: gpu.storage("ids", (alloc * 4) as u64),
             // `wave` holds the raw segment; n <= n_fbank*160 and n_fbank <=
             // 6*alloc (the LFR rows plus the four query rows fit in `alloc`).
@@ -1864,7 +2077,7 @@ impl Acts {
         })
     }
 
-    fn all(&self) -> [&wgpu::Buffer; 15] {
+    fn all(&self) -> [&wgpu::Buffer; 16] {
         [
             &self.in560,
             &self.h0,
@@ -1880,6 +2093,7 @@ impl Acts {
             &self.ctx,
             &self.fsmn,
             &self.logits,
+            &self.ctc_best_val,
             &self.ids,
         ]
     }
@@ -1972,6 +2186,27 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
             ),
         ],
         3,
+        &engine.uni,
+    ));
+    let (_, use_ctc_tile) = stage2_policy();
+    let flash_plain = push(bind(
+        dev,
+        &pipes.flash_plain_l,
+        "flash-plain",
+        &[(0, Res::Whole(&acts.qkv)), (1, Res::Whole(&acts.ctx))],
+        2,
+        &engine.uni,
+    ));
+    let flash = push(bind(
+        dev,
+        &pipes.flash_l,
+        "flash",
+        &[
+            (0, Res::Whole(&acts.qkv)),
+            (1, Res::Whole(&acts.ctx)),
+            (3, Res::Whole(&acts.seg_ids)),
+        ],
+        2,
         &engine.uni,
     ));
     let merge = push(bind(
@@ -2172,27 +2407,85 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         bg,
         pipe: Pid::LnF32F16,
     });
-    let ctc = push(bind(
-        dev,
-        &pipes.gemm_b_l,
-        "ctc",
-        &[
-            (0, Res::Whole(&acts.norm)),
-            (1, Res::Part(&engine.ctc_w)),
-            (2, Res::Whole(&acts.logits)),
-            (4, Res::Part(&engine.ctc_b)),
-        ],
-        3,
-        &engine.uni,
-    ));
-    let arg = push(bind(
-        dev,
-        &pipes.arg_l,
-        "arg",
-        &[(0, Res::Whole(&acts.logits)), (2, Res::Whole(&acts.ids))],
-        1,
-        &engine.uni,
-    ));
+    let mut ctc_tiles: Vec<(usize, usize, usize)> = Vec::new();
+    let (ctc, arg, arg_tile) = if use_ctc_tile {
+        for (v0, vw) in [
+            (0usize, 2048usize),
+            (2048, 2048),
+            (4096, 2048),
+            (6144, 2048),
+            (8192, 2048),
+            (10240, 2048),
+            (12288, 2048),
+            (14336, 2048),
+            (16384, 2048),
+            (18432, 2048),
+            (20480, 2048),
+            (22528, 2048),
+            (24576, 512),
+        ] {
+            let bg = push(bind(
+                dev,
+                &pipes.gemm_b_l,
+                "ctc-tile",
+                &[
+                    (0, Res::Whole(&acts.norm)),
+                    (
+                        1,
+                        Res::PartWindow(
+                            &engine.ctc_w,
+                            (v0 * HIDDEN * 4) as u64,
+                            (vw * HIDDEN * 4) as u64,
+                        ),
+                    ),
+                    (2, Res::Whole(&acts.logits)),
+                    (
+                        4,
+                        Res::PartWindow(&engine.ctc_b, (v0 * 4) as u64, (vw * 4) as u64),
+                    ),
+                ],
+                3,
+                &engine.uni,
+            ));
+            ctc_tiles.push((v0, vw, bg));
+        }
+        let arg_tile = push(bind(
+            dev,
+            &pipes.arg_tile_l,
+            "arg-tile",
+            &[
+                (0, Res::Whole(&acts.logits)),
+                (2, Res::Whole(&acts.ids)),
+                (3, Res::Whole(&acts.ctc_best_val)),
+            ],
+            1,
+            &engine.uni,
+        ));
+        (ctc_tiles[0].2, arg_tile, arg_tile)
+    } else {
+        let ctc = push(bind(
+            dev,
+            &pipes.gemm_b_l,
+            "ctc",
+            &[
+                (0, Res::Whole(&acts.norm)),
+                (1, Res::Part(&engine.ctc_w)),
+                (2, Res::Whole(&acts.logits)),
+                (4, Res::Part(&engine.ctc_b)),
+            ],
+            3,
+            &engine.uni,
+        ));
+        let arg = push(bind(
+            dev,
+            &pipes.arg_l,
+            "arg",
+            &[(0, Res::Whole(&acts.logits)), (2, Res::Whole(&acts.ids))],
+            1,
+            &engine.uni,
+        ));
+        (ctc, arg, arg)
+    };
     Ok(Plan {
         items,
         split,
@@ -2202,7 +2495,11 @@ fn build_plan(engine: &GpuEngine, acts: &Acts) -> Result<Plan> {
         merge,
         relu,
         ctc,
+        ctc_tiles,
         arg,
+        arg_tile,
+        flash,
+        flash_plain,
         bgs,
     })
 }
@@ -2231,6 +2528,13 @@ fn bind(
                     offset: p.offset,
                     size: std::num::NonZeroU64::new(p.size),
                 }),
+                Res::PartWindow(p, off, size) => {
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &p.buf,
+                        offset: p.offset + off,
+                        size: NonZeroU64::new(*size),
+                    })
+                }
             },
         })
         .collect();
@@ -2258,10 +2562,13 @@ impl Pipes {
         let fsmn_l = bgl(dev, "fsmn", &[ro(0), ro(1), uni(2), rw(3), ro(4), ro(5)]);
         let split_l = bgl(dev, "split", &[ro(0), rw(1), rw(2), rw(3), uni(4)]);
         let soft_l = bgl(dev, "soft", &[rw(0), uni(1), ro(2)]);
+        let flash_plain_l = bgl(dev, "flash-plain", &[ro(0), rw(1), uni(2)]);
+        let flash_l = bgl(dev, "flash", &[ro(0), rw(1), uni(2), ro(3)]);
         let merge_l = bgl(dev, "merge", &[ro(0), rw(1), uni(2)]);
         let add_l = bgl(dev, "add", &[ro(0), ro(1), rw(2), uni(3)]);
         let relu_l = bgl(dev, "relu", &[rw(0), uni(1)]);
         let arg_l = bgl(dev, "arg", &[ro(0), uni(1), rw(2)]);
+        let arg_tile_l = bgl(dev, "arg-tile", &[ro(0), uni(1), rw(2), rw(3)]);
         let fbank_l = bgl(dev, "fbank", &[ro(0), ro(1), ro(2), rw(3), uni_s(4)]);
         let lfr_l = bgl(
             dev,
@@ -2281,13 +2588,70 @@ impl Pipes {
         let fsmn_pl = pl(&fsmn_l, "fsmn");
         let split_pl = pl(&split_l, "split");
         let soft_pl = pl(&soft_l, "soft");
+        let flash_plain_pl = pl(&flash_plain_l, "flash-plain");
+        let flash_pl = pl(&flash_l, "flash");
         let merge_pl = pl(&merge_l, "merge");
         let add_pl = pl(&add_l, "add");
         let relu_pl = pl(&relu_l, "relu");
         let arg_pl = pl(&arg_l, "arg");
+        let arg_tile_pl = pl(&arg_tile_l, "arg-tile");
         let fbank_pl = pl(&fbank_l, "fbank");
         let lfr_pl = pl(&lfr_l, "lfr");
         // 一批批建（见 `Gpu::pipelines`）：逐条建时成本全在驱动侧编译。
+        let (soft_src, soft_plain_src, soft_cache_src, soft_cache_plain_src) =
+            if gpu.caps.has_subgroup {
+                (
+                    shaders::softmax_sg(),
+                    shaders::softmax_plain_sg(),
+                    shaders::softmax_cached_sg(),
+                    shaders::softmax_cached_plain_sg(),
+                )
+            } else {
+                (
+                    shaders::softmax(),
+                    shaders::softmax_plain(),
+                    shaders::softmax_cached(),
+                    shaders::softmax_cached_plain(),
+                )
+            };
+        let (arg_src, arg_tile_src, fbank_src, lfr_src) = if gpu.caps.has_subgroup {
+            (
+                shaders::argmax_sg(),
+                shaders::argmax_tile_sg(),
+                shaders::fbank_sg(),
+                shaders::lfr_features_sg(),
+            )
+        } else {
+            (
+                shaders::argmax(),
+                shaders::argmax_tile(),
+                shaders::fbank(),
+                shaders::lfr_features(),
+            )
+        };
+        let (flash_plain_src, flash_plain_entry, flash_src, flash_entry) =
+            if gpu.caps.has_subgroup && gpu.caps.subgroup_min_size >= 16 {
+                (
+                    shaders::flash_attend_plain_sg16(),
+                    "flash_attend_plain_sg16",
+                    shaders::flash_attend_masked_sg16(),
+                    "flash_attend_masked_sg16",
+                )
+            } else if gpu.caps.has_subgroup && gpu.caps.subgroup_min_size >= 8 {
+                (
+                    shaders::flash_attend_plain_sg8(),
+                    "flash_attend_plain_sg8",
+                    shaders::flash_attend_masked_sg8(),
+                    "flash_attend_masked_sg8",
+                )
+            } else {
+                (
+                    shaders::flash_attend_plain(),
+                    "flash_attend_plain",
+                    shaders::flash_attend_masked(),
+                    "flash_attend_masked",
+                )
+            };
         let jobs = [
             PipeJob::new("ln", shaders::layernorm(), "layernorm", &ln_pl),
             PipeJob::new("gemm", gemm_f32(false, false, false), "gemm", &gemm_pl),
@@ -2335,31 +2699,96 @@ impl Pipes {
                 &fsmn_pl,
             ),
             PipeJob::new("split", shaders::split_qkv(), "split", &split_pl),
-            PipeJob::new("soft", shaders::softmax(), "softmax", &soft_pl),
+            PipeJob::new(
+                "soft",
+                soft_src,
+                if gpu.caps.has_subgroup {
+                    "softmax_sg"
+                } else {
+                    "softmax"
+                },
+                &soft_pl,
+            ),
             PipeJob::new(
                 "soft-plain",
-                shaders::softmax_plain(),
-                "softmax_plain",
+                soft_plain_src,
+                if gpu.caps.has_subgroup {
+                    "softmax_plain_sg"
+                } else {
+                    "softmax_plain"
+                },
                 &soft_pl,
             ),
             PipeJob::new(
                 "soft-cache",
-                shaders::softmax_cached(),
-                "softmax_cached",
+                soft_cache_src,
+                if gpu.caps.has_subgroup {
+                    "softmax_cached_sg"
+                } else {
+                    "softmax_cached"
+                },
                 &soft_pl,
             ),
             PipeJob::new(
                 "soft-cache-plain",
-                shaders::softmax_cached_plain(),
-                "softmax_cached_plain",
+                soft_cache_plain_src,
+                if gpu.caps.has_subgroup {
+                    "softmax_cached_plain_sg"
+                } else {
+                    "softmax_cached_plain"
+                },
                 &soft_pl,
             ),
+            PipeJob::new(
+                "flash-plain",
+                flash_plain_src,
+                flash_plain_entry,
+                &flash_plain_pl,
+            ),
+            PipeJob::new("flash", flash_src, flash_entry, &flash_pl),
             PipeJob::new("merge", shaders::merge_heads(), "merge", &merge_pl),
             PipeJob::new("add", shaders::add(), "add", &add_pl),
             PipeJob::new("relu", shaders::relu(), "relu", &relu_pl),
-            PipeJob::new("arg", shaders::argmax(), "argmax", &arg_pl),
-            PipeJob::new("fbank", shaders::fbank(), "fbank", &fbank_pl),
-            PipeJob::new("lfr", shaders::lfr_features(), "lfr_features", &lfr_pl),
+            PipeJob::new(
+                "arg",
+                arg_src,
+                if gpu.caps.has_subgroup {
+                    "argmax_sg"
+                } else {
+                    "argmax"
+                },
+                &arg_pl,
+            ),
+            PipeJob::new(
+                "arg-tile",
+                arg_tile_src,
+                if gpu.caps.has_subgroup {
+                    "argmax_tile_sg"
+                } else {
+                    "argmax_tile"
+                },
+                &arg_tile_pl,
+            ),
+            PipeJob::new(
+                "fbank",
+                fbank_src,
+                if gpu.caps.has_subgroup {
+                    "fbank_sg"
+                } else {
+                    "fbank"
+                },
+                &fbank_pl,
+            ),
+            PipeJob::new(
+                "lfr",
+                lfr_src,
+                if gpu.caps.has_subgroup {
+                    "lfr_features_sg"
+                } else {
+                    "lfr_features"
+                },
+                &lfr_pl,
+            ),
         ];
         let mut built = gpu.pipelines_cached(&jobs, cache_dir)?;
         let mut take = |name: &str| -> Result<wgpu::ComputePipeline> {
@@ -2388,10 +2817,13 @@ impl Pipes {
             soft_plain: take("soft-plain")?,
             soft_cached: take("soft-cache")?,
             soft_cached_plain: take("soft-cache-plain")?,
+            flash_plain: take("flash-plain")?,
+            flash: take("flash")?,
             merge: take("merge")?,
             add: take("add")?,
             relu: take("relu")?,
             arg: take("arg")?,
+            arg_tile: take("arg-tile")?,
             fbank: take("fbank")?,
             lfr: take("lfr")?,
             ln_l,
@@ -2400,10 +2832,13 @@ impl Pipes {
             fsmn_l,
             split_l,
             soft_l,
+            flash_plain_l,
+            flash_l,
             merge_l,
             add_l,
             relu_l,
             arg_l,
+            arg_tile_l,
             fbank_l,
             lfr_l,
         })
@@ -2444,10 +2879,13 @@ impl Pipes {
             Pid::SoftPlain => &self.soft_plain,
             Pid::SoftCached => &self.soft_cached,
             Pid::SoftCachePlain => &self.soft_cached_plain,
+            Pid::FlashPlain => &self.flash_plain,
+            Pid::Flash => &self.flash,
             Pid::Merge => &self.merge,
             Pid::Add => &self.add,
             Pid::Relu => &self.relu,
             Pid::Arg => &self.arg,
+            Pid::ArgTile => &self.arg_tile,
         }
     }
 }

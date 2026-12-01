@@ -346,6 +346,7 @@ impl Gpu {
                         label: Some("sensevoice-small-wgpu"),
                         required_features: feats,
                         required_limits: limits.clone(),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
                         ..Default::default()
                     })
                     .await

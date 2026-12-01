@@ -26,8 +26,11 @@ fn all_shaders() -> Vec<(&'static str, String)> {
         ("add", shaders::add()),
         ("relu", shaders::relu()),
         ("argmax", shaders::argmax()),
+        ("argmax_tile", shaders::argmax_tile()),
         ("fbank", shaders::fbank()),
         ("lfr_features", shaders::lfr_features()),
+        ("flash_attend_plain", shaders::flash_attend_plain()),
+        ("flash_attend_masked", shaders::flash_attend_masked()),
         ("gemm_f32", gemm_f32::gemm_f32(false, false, false)),
         ("gemm_f32_transb", gemm_f32::gemm_f32(true, false, false)),
         ("gemm_f32_beta", gemm_f32::gemm_f32(false, true, false)),
@@ -78,6 +81,45 @@ fn all_shaders_parse_and_validate_offline() {
         Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn all_subgroup_shaders_validate_offline_without_enable_subgroups() {
+    for (name, src) in [
+        ("softmax_sg", shaders::softmax_sg()),
+        ("softmax_plain_sg", shaders::softmax_plain_sg()),
+        ("softmax_cached_sg", shaders::softmax_cached_sg()),
+        ("softmax_cached_plain_sg", shaders::softmax_cached_plain_sg()),
+        ("argmax_sg", shaders::argmax_sg()),
+        ("argmax_tile_sg", shaders::argmax_tile_sg()),
+        ("fbank_sg", shaders::fbank_sg()),
+        ("lfr_features_sg", shaders::lfr_features_sg()),
+        ("flash_attend_plain_sg8", shaders::flash_attend_plain_sg8()),
+        ("flash_attend_masked_sg8", shaders::flash_attend_masked_sg8()),
+        ("flash_attend_plain_sg16", shaders::flash_attend_plain_sg16()),
+        ("flash_attend_masked_sg16", shaders::flash_attend_masked_sg16()),
+    ] {
+        assert!(
+            !src.contains("enable subgroups;"),
+            "{name} emits subgroup extension"
+        );
+        let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        Validator::new(ValidationFlags::all(), Capabilities::SUBGROUP)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut layouter = Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, gv)| gv.space == wgpu::naga::AddressSpace::WorkGroup)
+            .map(|(_, gv)| layouter[gv.ty].size)
+            .sum();
+        assert!(
+            bytes <= 16_384,
+            "{name} uses {bytes} bytes of workgroup storage"
+        );
     }
 }
 
