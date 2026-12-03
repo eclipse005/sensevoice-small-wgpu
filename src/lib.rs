@@ -9,15 +9,25 @@ mod audio;
 mod cpu_affinity;
 mod ctc;
 mod encoder_cpu;
-mod encoder_gpu;
-mod frontend;
-mod gemm_f32;
-mod gpu;
-mod pt;
+#[doc(hidden)]
+pub mod encoder_gpu;
+#[doc(hidden)]
+pub mod frontend;
+#[doc(hidden)]
+pub mod gemm_f32;
+#[doc(hidden)]
+pub mod gpu;
+#[doc(hidden)]
+pub mod gpu_self_test;
 mod postprocess;
-mod shaders;
+mod pt;
+#[doc(hidden)]
+pub mod safetensors;
+#[doc(hidden)]
+pub mod shaders;
 mod tokenizer;
-mod tuning;
+#[doc(hidden)]
+pub mod tuning;
 mod vad;
 mod weights;
 
@@ -108,6 +118,7 @@ pub struct Transcript {
     pub n_input: usize,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Engine {
     Cpu(CpuEngine),
     Gpu(GpuEngine),
@@ -120,7 +131,6 @@ pub struct Model {
     engine: Engine,
     device: String,
 }
-
 
 /// Temporary memory probe (`SVS_MEM_TRACE=1`): peak working set at load phases.
 fn mem_probe(tag: &str) {
@@ -152,7 +162,10 @@ fn mem_probe(tag: &str) {
                 cb: u32,
             ) -> i32;
         }
-        let mut pmc = Pmc { cb: std::mem::size_of::<Pmc>() as u32, ..Default::default() };
+        let mut pmc = Pmc {
+            cb: std::mem::size_of::<Pmc>() as u32,
+            ..Default::default()
+        };
         unsafe {
             if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
                 eprintln!(
@@ -170,21 +183,35 @@ fn mem_probe(tag: &str) {
 impl Model {
     pub fn load(model_dir: &Path, device: &str) -> Result<Self> {
         let sel = DeviceSelector::parse(device)?;
-        let mut weights = Weights::load(model_dir)?;
-        mem_probe("after Weights::load");
-        let embed = weights.embed.clone();
+        let streaming = model_dir.join("model.safetensors").exists() && !tuning::use_pt();
         let front = Frontend::load(model_dir)?;
         let tok = Tokenizer::load(model_dir)?;
         mem_probe("after Frontend+Tokenizer");
-        let (engine, device) = if sel == DeviceSelector::Cpu {
-            (Engine::Cpu(CpuEngine::new(weights)), "cpu".to_string())
+        let (embed, engine, device) = if sel == DeviceSelector::Cpu {
+            let weights = Weights::load(model_dir)?;
+            mem_probe("after Weights::load");
+            let embed = weights.embed.clone();
+            (
+                embed,
+                Engine::Cpu(CpuEngine::new(weights)),
+                "cpu".to_string(),
+            )
         } else {
             let gpu = pollster::block_on(Gpu::new_with(sel))?;
             let device = gpu.describe();
             eprintln!("sensevoice: {device}");
-            let engine = GpuEngine::new(gpu, &mut weights, &front)?;
-            mem_probe("after GpuEngine::new");
-            (Engine::Gpu(engine), device)
+            if streaming {
+                let (engine, embed) = GpuEngine::new_streaming(gpu, model_dir, &front)?;
+                mem_probe("after GpuEngine::new_streaming");
+                (embed, Engine::Gpu(engine), device)
+            } else {
+                let mut weights = Weights::load(model_dir)?;
+                mem_probe("after Weights::load");
+                let embed = weights.embed.clone();
+                let engine = GpuEngine::new(gpu, &mut weights, &front, Some(model_dir))?;
+                mem_probe("after GpuEngine::new");
+                (embed, Engine::Gpu(engine), device)
+            }
         };
         Ok(Self {
             front,
@@ -202,7 +229,7 @@ impl Model {
         if let Engine::Gpu(gpu) = &mut self.engine {
             if n_samples >= WINDOW {
                 let n_fbank = 1 + (n_samples - WINDOW) / SHIFT;
-                let lfr_rows = (n_fbank + LFR_N - 1) / LFR_N;
+                let lfr_rows = n_fbank.div_ceil(LFR_N);
                 gpu.reserve_frames(lfr_rows + 4)?;
             }
         }
@@ -261,7 +288,7 @@ impl Model {
                         continue;
                     }
                     let n_fbank = 1 + (audio.len() - WINDOW) / SHIFT;
-                    let lfr_rows = (n_fbank + LFR_N - 1) / LFR_N;
+                    let lfr_rows = n_fbank.div_ceil(LFR_N);
                     layout.push((i, total_rows, lfr_rows, total_lfr));
                     total_rows += lfr_rows + 4;
                     total_lfr += lfr_rows;
@@ -270,18 +297,27 @@ impl Model {
                 // segment's GEMM grids are one or two m blocks, so each cut
                 // pays ~20 ms of underutilised launch) for an O(T^2) sweep
                 // over the masked-out attention pairs (~50 ns each, measured).
-                // Many short VAD cuts win big; a handful of 15 s segments lose.
-                let waste: u64 = (total_rows * total_rows) as u64
-                    - layout.iter().map(|l| ((l.2 + 4) * (l.2 + 4)) as u64).sum::<u64>();
-                let worth_it = (layout.len() as u64) * 20_000_000 > 50 * waste;
-                if layout.len() < 2 || !worth_it {
+                // Flash attention removes the quadratic score buffer and skips
+                // cross-segment tiles, so a long concatenation is still cheap
+                // as long as it fits the engine's frame budget.
+                let worth_it = if gpu.uses_flash() {
+                    layout.len() >= 2 && total_rows <= gpu.max_frames().min(4096)
+                } else {
+                    let waste: u64 = (total_rows * total_rows) as u64
+                        - layout
+                            .iter()
+                            .map(|l| ((l.2 + 4) * (l.2 + 4)) as u64)
+                            .sum::<u64>();
+                    (layout.len() as u64) * 20_000_000 > 50 * waste
+                };
+                if !worth_it {
                     // Prefer the per-segment loop: one usable segment, or the
                     // attention's quadratic term costs more than the launches.
                 } else {
                     gpu.reserve_frames(total_rows)?;
                     let mut ids: Vec<u32> = Vec::with_capacity(total_rows);
-                    for si in 0..layout.len() {
-                        for _ in 0..layout[si].2 + 4 {
+                    for (si, item) in layout.iter().enumerate() {
+                        for _ in 0..item.2 + 4 {
                             ids.push(si as u32);
                         }
                     }
@@ -318,51 +354,51 @@ impl Model {
             }
         }
         if !concat_done {
-        for (start, end, audio) in jobs {
-            if audio.len() < WINDOW {
-                continue;
+            for (start, end, audio) in jobs {
+                if audio.len() < WINDOW {
+                    continue;
+                }
+                let ids = match &mut self.engine {
+                    Engine::Cpu(cpu) => {
+                        // The CPU frontend stays the alignment oracle for this path.
+                        let t0 = Instant::now();
+                        let prep = self.front.prepare(audio, &self.embed, lid, itn)?;
+                        frontend_ms += elapsed_ms(t0);
+                        feat_sum += prep.feat_sum;
+                        n_lfr += prep.n_lfr;
+                        n_input += prep.t;
+                        let t1 = Instant::now();
+                        let ids = cpu.encode(&prep.x, prep.t, ban);
+                        encode_ms += elapsed_ms(t1);
+                        ids
+                    }
+                    Engine::Gpu(gpu) => {
+                        // Same features, computed on the GPU: the CPU only uploads
+                        // the samples and reads back the token ids.
+                        let n_fbank = 1 + (audio.len() - WINDOW) / SHIFT;
+                        let lfr_rows = n_fbank.div_ceil(LFR_N);
+                        let t = lfr_rows + 4;
+                        let t0 = Instant::now();
+                        gpu.run_frontend(audio, n_fbank, t, lid as u32, itn as u32)?;
+                        frontend_ms += elapsed_ms(t0);
+                        n_lfr += lfr_rows;
+                        n_input += t;
+                        let t1 = Instant::now();
+                        let (ids, fs) = gpu.encode(t, lfr_rows, ban)?;
+                        encode_ms += elapsed_ms(t1);
+                        feat_sum += fs;
+                        ids
+                    }
+                };
+                let raw = self.tok.decode(&ids);
+                raws.push(raw.clone());
+                segments.push(SegmentOut {
+                    start_ms: start,
+                    end_ms: end,
+                    raw,
+                    token_ids: ids,
+                });
             }
-            let ids = match &mut self.engine {
-                Engine::Cpu(cpu) => {
-                    // The CPU frontend stays the alignment oracle for this path.
-                    let t0 = Instant::now();
-                    let prep = self.front.prepare(audio, &self.embed, lid, itn)?;
-                    frontend_ms += elapsed_ms(t0);
-                    feat_sum += prep.feat_sum;
-                    n_lfr += prep.n_lfr;
-                    n_input += prep.t;
-                    let t1 = Instant::now();
-                    let ids = cpu.encode(&prep.x, prep.t, ban);
-                    encode_ms += elapsed_ms(t1);
-                    ids
-                }
-                Engine::Gpu(gpu) => {
-                    // Same features, computed on the GPU: the CPU only uploads
-                    // the samples and reads back the token ids.
-                    let n_fbank = 1 + (audio.len() - WINDOW) / SHIFT;
-                    let lfr_rows = (n_fbank + LFR_N - 1) / LFR_N;
-                    let t = lfr_rows + 4;
-                    let t0 = Instant::now();
-                    gpu.run_frontend(audio, n_fbank, t, lid as u32, itn as u32)?;
-                    frontend_ms += elapsed_ms(t0);
-                    n_lfr += lfr_rows;
-                    n_input += t;
-                    let t1 = Instant::now();
-                    let (ids, fs) = gpu.encode(t, lfr_rows, ban)?;
-                    encode_ms += elapsed_ms(t1);
-                    feat_sum += fs;
-                    ids
-                }
-            };
-            let raw = self.tok.decode(&ids);
-            raws.push(raw.clone());
-            segments.push(SegmentOut {
-                start_ms: start,
-                end_ms: end,
-                raw,
-                token_ids: ids,
-            });
-        }
         }
         let t2 = Instant::now();
         let raw = raws.join(" ");

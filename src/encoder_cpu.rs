@@ -206,13 +206,13 @@ impl CpuEngine {
         dst: &mut [f32],
         t: usize,
         residual: bool,
-        mut s: &mut Scratch,
+        s: &mut Scratch,
         prof: &mut Prof,
     ) {
         let d_in = layer.in_dim;
         tprof!(prof, ln, layer_norm(&mut s.norm, x, &layer.n1_w, &layer.n1_b, d_in));
         trace_f("norm", &s.norm);
-        sanm(&mut s, layer, t, prof);
+        sanm(s, layer, t, prof);
         tprof!(prof, tail, if residual {
             dst.par_iter_mut()
                 .zip(x.par_iter())
@@ -289,7 +289,7 @@ fn sanm(s: &mut Scratch, layer: &Layer, t: usize, prof: &mut Prof) {
                     row[c] = (row[c] + b[c]) * scale;
                 }
                 for c in HIDDEN..QKV {
-                    row[c] = row[c] + b[c];
+                    row[c] += b[c];
                 }
             });
         });
@@ -298,8 +298,8 @@ fn sanm(s: &mut Scratch, layer: &Layer, t: usize, prof: &mut Prof) {
         tprof!(prof, qkv, linear_acc(&mut s.qkv, &s.norm, &layer.qkv.w, t, d_in, QKV));
         tprof!(prof, bias, {
             s.qkv.par_chunks_mut(QKV).for_each(|row| {
-                for c in 0..HIDDEN {
-                    row[c] *= scale;
+                for v in row.iter_mut().take(HIDDEN) {
+                    *v *= scale;
                 }
             });
         });
@@ -409,7 +409,7 @@ fn fsmn_into(out: &mut [f32], qkv: &[f32], weight: &[f32], t: usize) {
     // weight `weight[c * 11 + k]`. 5632 floats once per call; without it the
     // inner loop would gather the weights at a 44-byte stride.
     let mut w_t = [0f32; 11 * HIDDEN];
-    for (c, wc) in weight.chunks_exact(11).enumerate() {
+    for (c, wc) in weight.as_chunks::<11>().0.iter().enumerate() {
         for (k, w) in wc.iter().enumerate() {
             w_t[k * HIDDEN + c] = *w;
         }
