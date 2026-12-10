@@ -67,12 +67,24 @@ const RUNTIMES: &[(&str, wgpu::Backend)] = &[
     ("gl", wgpu::Backend::Gl),
 ];
 
-const API_RANK_ORDER: [wgpu::Backend; 4] = [
-    wgpu::Backend::Vulkan,
-    wgpu::Backend::Metal,
-    wgpu::Backend::Dx12,
-    wgpu::Backend::Gl,
-];
+/// Most preferred API first. Metal is the OS compute API on Apple platforms,
+/// where Vulkan only exists through a portability layer (MoltenVK), so the
+/// order is platform-specific; everywhere else Vulkan is the native one.
+const API_RANK_ORDER: [wgpu::Backend; 4] = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    [
+        wgpu::Backend::Metal,
+        wgpu::Backend::Vulkan,
+        wgpu::Backend::Dx12,
+        wgpu::Backend::Gl,
+    ]
+} else {
+    [
+        wgpu::Backend::Vulkan,
+        wgpu::Backend::Metal,
+        wgpu::Backend::Dx12,
+        wgpu::Backend::Gl,
+    ]
+};
 
 impl DeviceSelector {
     pub fn parse(spec: &str) -> Result<Self> {
