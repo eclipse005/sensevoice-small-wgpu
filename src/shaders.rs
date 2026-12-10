@@ -37,6 +37,12 @@ pub fn source(name: &str) -> String {
 pub const SOFT_CACHE_MAX: u32 = 3584;
 pub const SOFT_CACHE_SMEM: u32 = (256 + SOFT_CACHE_MAX) * 4;
 
+/// A warp-per-row form (registers plus `subgroupShuffleXor`, no shared
+/// staging and no barriers) was implemented and measured: it passes the gold
+/// token gate but is neutral end-to-end (127.2 vs 127.3 ms encode on 15 s_en,
+/// six interleaved runs), and replaying the shipped kernel twice costs what
+/// replaying a GEMM twice does. The serial one-lane chain is therefore not what
+/// limits this kernel, so the validated association stays.
 pub fn layernorm() -> String {
     // One row is 128–140 vec4s. Four rows share a 128-thread workgroup whose
     // 32-lane row groups stage the row into shared memory with coalesced

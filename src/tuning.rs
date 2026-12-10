@@ -73,7 +73,24 @@ pub fn gemm_threads() -> usize {
             .ok()
             .filter(|v| !v.is_empty())
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| 2 * rayon::current_num_threads())
+            .unwrap_or_else(|| {
+                let n = rayon::current_num_threads();
+                // Two chunks per thread lets the P-cores steal from the E-cores
+                // on a big hybrid (8P+12E: 40 chunks beat 20 by 6%). Apple
+                // silicon saturates its shared memory system earlier: on an M4
+                // (4P+6E, 10 rayon threads) 12 chunks beat 20 by 6.2% -- 393.8
+                // vs 419.9 ms, 12 wins in 8/8 paired 15 s_en runs -- and 15 by
+                // 1.6%. So macOS gets one and a bit chunks per thread; other
+                // hosts keep the measured 2n.
+                #[cfg(target_os = "macos")]
+                {
+                    n + 2
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    2 * n
+                }
+            })
     })
 }
 
